@@ -325,7 +325,7 @@ msgstr "Bloquear Tela"
 
 #: ../../keybinding1/shortcuts/id_name_map.go:17
 msgid "Show/Hide the dock"
-msgstr "Exibir/ocultar o dock"
+msgstr "Exibir/ocultar a dock"
 
 #: ../../keybinding1/shortcuts/id_name_map.go:18
 msgid "Shutdown interface"
