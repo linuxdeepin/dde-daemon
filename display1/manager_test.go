@@ -194,6 +194,96 @@ func Test_getMirrorConfigs(t *testing.T) {
 	assert.True(t, configs.getByUuid("uuid-edp").Primary)
 }
 
+// 重复 UUID 且复制配置 Name 过期时，getMirrorConfigs 必须只把几何命中的
+// 唯一配置设为主屏，不能出现多条 Primary。
+func Test_getMirrorConfigsDuplicateUuidKeepsSinglePrimary(t *testing.T) {
+	const uuid = "@DP-1|hash|v1"
+
+	dp0 := newMirrorTestMonitor(1, "DP-1", uuid)
+	dp0.X, dp0.Y, dp0.Width, dp0.Height = 0, 0, 1920, 1080
+	dp1 := newMirrorTestMonitor(2, "DP-2", uuid)
+	dp1.X, dp1.Y, dp1.Width, dp1.Height = 1920, 0, 1920, 1080
+	monitors := Monitors{dp0, dp1}
+	id := monitorsId{v1: uuid + "," + uuid}
+
+	m := newMirrorTestManager()
+	m.DisplayMode = DisplayModeExtend
+	m.Primary = "DP-2"
+	m.sysConfig.Config.Screens[id.v1] = &SysScreenConfig{
+		Mirror: &SysMonitorModeConfig{Monitors: SysMonitorConfigs{
+			{UUID: uuid, Name: "DP-8", Enabled: true, X: 0, Y: 0, Width: 1920, Height: 1080, Primary: true},
+			{UUID: uuid, Name: "DP-9", Enabled: true, X: 1920, Y: 0, Width: 1920, Height: 1080},
+		}},
+	}
+
+	configs, needSaveCfg, err := m.getMirrorConfigs(id, monitors)
+	assert.NoError(t, err)
+	assert.True(t, needSaveCfg)
+
+	primaryCount := 0
+	var primary *SysMonitorConfig
+	for _, cfg := range configs {
+		if cfg.Primary {
+			primaryCount++
+			primary = cfg
+		}
+	}
+	assert.Equal(t, 1, primaryCount, "duplicate UUID configs produced multiple primaries: %+v", configs)
+	if assert.NotNil(t, primary) {
+		assert.Equal(t, "DP-9", primary.Name)
+		assert.Equal(t, int16(1920), primary.X)
+	}
+}
+
+// primaryFillModeKey 不能在 Name 为空或过期时解引用 nil monitor。
+func TestPrimaryFillModeKey(t *testing.T) {
+	monitor := &Monitor{Name: "DP-2", uuid: "uuid-2", Width: 1920, Height: 1080}
+	monitors := Monitors{monitor}
+	want := "uuid-2:1920x1080"
+
+	tests := []struct {
+		name    string
+		configs SysMonitorConfigs
+		want    string
+	}{
+		{
+			name:    "empty name falls back to uuid",
+			configs: SysMonitorConfigs{{UUID: "uuid-2", Name: "", Primary: true}},
+			want:    want,
+		},
+		{
+			name:    "stale name falls back to uuid",
+			configs: SysMonitorConfigs{{UUID: "uuid-2", Name: "DP-9", Primary: true}},
+			want:    want,
+		},
+		{
+			name:    "stale name and uuid are skipped",
+			configs: SysMonitorConfigs{{UUID: "stale-uuid", Name: "", Primary: true}},
+			want:    "",
+		},
+		{
+			name:    "non primary entry is ignored",
+			configs: SysMonitorConfigs{{UUID: "uuid-2", Name: "DP-2"}},
+			want:    "",
+		},
+		{
+			name: "unresolvable primary is skipped",
+			configs: SysMonitorConfigs{
+				{UUID: "stale-uuid", Name: "DP-9", Primary: true},
+				{UUID: "uuid-2", Name: "DP-2", Primary: true},
+			},
+			want: want,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := primaryFillModeKey(monitors, tt.configs); got != tt.want {
+				t.Fatalf("primaryFillModeKey() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 // saveExtendPrimary 模拟"扩展模式主屏"：把扩展模式配置里的主屏写成 primaryUuid。
 func saveExtendPrimary(m *Manager, id monitorsId, primaryUuid string) {
 	m.sysConfig.Config.Screens[id.v1] = &SysScreenConfig{
