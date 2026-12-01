@@ -7,7 +7,6 @@ package display1
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -217,12 +216,18 @@ func parseEdid(edid []byte) (string, string) {
 	return string(maInf), string(moInf)
 }
 
-func getOutputUuid(name, stdName string, edid []byte) string {
+// edidFingerprint 返回用于识别显示器的 EDID 指纹，与 getOutputUuid 中的哈希保持一致。
+// 只有前 128 字节参与计算：既兼容既有配置，也避免扩展块差异改变已有 UUID。
+func edidFingerprint(edid []byte) string {
 	if len(edid) < 128 {
-		return name + "||v1"
+		return ""
 	}
-
 	id, _ := utils.SumStrMd5(string(edid[:128]))
+	return id
+}
+
+func getOutputUuid(name, stdName string, edid []byte) string {
+	id := edidFingerprint(edid)
 	if id == "" {
 		return name + "||v1"
 	}
@@ -414,26 +419,65 @@ func hasRate(rates []float64, rate float64) bool {
 
 var regCardOutput = regexp.MustCompile(`^card\d+-.+`)
 
-func getStdMonitorName(edid []byte) (string, error) {
+const sysDrmDir = "/sys/class/drm"
+
+// drmConnector 是 /sys/class/drm 下一个已经报告 EDID 的 connector。
+type drmConnector struct {
+	// name 是 connector 名，例如 card1-DP-3 中的 DP-3。
+	name string
+	edid []byte
+}
+
+// listSysDrmConnectors 读取 dir 下所有 connector 的 EDID，目录参数便于测试。
+//
+// 每轮显示器刷新只调用一次：标准名的歧义判定依赖当前所有 connector 的状态，
+// 不能跨轮缓存判定结论，否则同一拓扑在热插和 daemon 重启后会得到不同 UUID。
+func listSysDrmConnectors(dir string) []drmConnector {
 	// /sys/class/drm/card0-HDMI-A-1
-	fileInfos, err := os.ReadDir("/sys/class/drm")
+	fileInfos, err := os.ReadDir(dir)
 	if err != nil {
-		return "", err
+		logger.Warningf("read %s failed: %v", dir, err)
+		return nil
 	}
+
+	var connectors []drmConnector
 	for _, info := range fileInfos {
 		name := info.Name()
-		if regCardOutput.MatchString(name) {
-			nameParts := strings.SplitN(name, "-", 2)
-			if len(nameParts) == 2 {
-				outputName := nameParts[1]
-				sysEdid, _ := readSysDrmEdid(name)
-				if outputName != "" && len(sysEdid) > 0 && edidEqual(edid, sysEdid) {
-					return outputName, nil
-				}
-			}
+		if !regCardOutput.MatchString(name) {
+			continue
 		}
+
+		nameParts := strings.SplitN(name, "-", 2)
+		if len(nameParts) != 2 || nameParts[1] == "" {
+			continue
+		}
+
+		sysEdid, err := readSysDrmEdid(dir, name)
+		if err != nil || len(sysEdid) == 0 {
+			continue
+		}
+		connectors = append(connectors, drmConnector{name: nameParts[1], edid: sysEdid})
 	}
-	return "", errors.New("can not get std name")
+	return connectors
+}
+
+// matchConnectorNames 返回 EDID 匹配的 connector 名，保持目录枚举顺序，
+// 与旧实现“取第一个匹配项”的偏好一致。跨显卡的同名 connector 只保留一次：
+// 它们对应的标准名相同，不应被当成两个不同的候选。
+func matchConnectorNames(connectors []drmConnector, edid []byte) []string {
+	var names []string
+	seen := make(map[string]struct{})
+	for _, connector := range connectors {
+		if _, ok := seen[connector.name]; ok {
+			continue
+		}
+		if !edidEqual(edid, connector.edid) {
+			continue
+		}
+		seen[connector.name] = struct{}{}
+		names = append(names, connector.name)
+	}
+	return names
 }
 
 func edidEqual(edid1, edid2 []byte) bool {
@@ -448,7 +492,7 @@ func edidEqual(edid1, edid2 []byte) bool {
 	return false
 }
 
-func readSysDrmEdid(name string) ([]byte, error) {
-	content, err := os.ReadFile(filepath.Join("/sys/class/drm", name, "edid"))
+func readSysDrmEdid(dir, name string) ([]byte, error) {
+	content, err := os.ReadFile(filepath.Join(dir, name, "edid"))
 	return content, err
 }
