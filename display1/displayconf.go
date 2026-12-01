@@ -50,8 +50,15 @@ type SysCache struct {
 
 // UserConfig v1
 type UserConfig struct {
-	Version string
-	Screens map[string]UserScreenConfig
+	Version  string
+	Screens  map[string]UserScreenConfig
+	LidScale *LidScaleConfig `json:",omitempty"`
+}
+
+// 缩放仍由 XSettings 生效，这里只保存开合盖切换时各显示器的配置。
+type LidScaleConfig struct {
+	Factors      map[string]map[string]float64 // 显示器 UUID -> 原有缩放映射
+	ExternalUUID string                        `json:",omitempty"` // 尚未切回内屏的外屏
 }
 
 func (cfg *UserConfig) fix() {
@@ -382,6 +389,8 @@ type SysScreenConfig struct {
 	Single      *SysMonitorModeConfig            `json:",omitempty"`
 	OnlyOneMap  map[string]*SysMonitorModeConfig `json:",omitempty"`
 	OnlyOneUuid string                           `json:",omitempty"`
+	// Single 已保存合盖时用户确认的配置，后续合盖应恢复而非初始化。
+	LidClosedConfigured bool `json:",omitempty"`
 }
 
 func isCurrentVersionUuid(uuid string) bool {
@@ -393,7 +402,7 @@ func (c *SysScreenConfig) updateUuid(monitors Monitors) (result *SysScreenConfig
 		return nil, false
 	}
 
-	result = &SysScreenConfig{}
+	result = &SysScreenConfig{LidClosedConfigured: c.LidClosedConfigured}
 
 	if c.Mirror != nil {
 		changed := false
@@ -478,10 +487,11 @@ func (c *SysScreenConfig) clone() *SysScreenConfig {
 		return nil
 	}
 	result := &SysScreenConfig{
-		Mirror:      c.Mirror.clone(),
-		Extend:      c.Extend.clone(),
-		Single:      c.Single.clone(),
-		OnlyOneUuid: c.OnlyOneUuid,
+		Mirror:              c.Mirror.clone(),
+		Extend:              c.Extend.clone(),
+		Single:              c.Single.clone(),
+		OnlyOneUuid:         c.OnlyOneUuid,
+		LidClosedConfigured: c.LidClosedConfigured,
 	}
 	if len(c.OnlyOneMap) > 0 {
 		result.OnlyOneMap = make(map[string]*SysMonitorModeConfig, len(c.OnlyOneMap))
