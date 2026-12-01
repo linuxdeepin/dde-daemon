@@ -171,8 +171,6 @@ type xMonitorManager struct {
 	outputs                 map[randr.Output]*OutputInfo
 	primary                 randr.Output
 	monitorChangedCbEnabled bool
-	// 键是 x 的 output 名称，值是标准名。
-	stdNamesCache map[string]string
 }
 
 func newXMonitorManager(xConn *x.Conn, hasRandr1d2 bool) *xMonitorManager {
@@ -181,7 +179,6 @@ func newXMonitorManager(xConn *x.Conn, hasRandr1d2 bool) *xMonitorManager {
 		hasRandr1d2:             hasRandr1d2,
 		crtcs:                   make(map[randr.Crtc]*CrtcInfo),
 		outputs:                 make(map[randr.Output]*OutputInfo),
-		stdNamesCache:           make(map[string]string),
 		monitorChangedCbEnabled: true,
 	}
 	err := xmm.init()
@@ -440,24 +437,73 @@ func toMonitorInfoMap(monitors []*MonitorInfo) map[uint32]*MonitorInfo {
 	return result
 }
 
-func (mm *xMonitorManager) getStdMonitorName(name string, edid []byte) (string, error) {
-	// NOTE：不要加锁
-	stdName := mm.stdNamesCache[name]
-	if stdName != "" {
-		return stdName, nil
+// edidOwner 是 assignStdNames 的输入，只保留判定标准名歧义所需的字段。
+type edidOwner struct {
+	Name      string
+	Connected bool
+	EDID      []byte
+}
+
+// assignStdNames 为一批已连接的显示器决定 stdName。
+//
+// 判定只依赖本轮传入的 X 输出和 DRM connector 列表，不缓存结论：connector 的
+// EDID 是逐步探测出来的，缓存上一轮的判定会让同一拓扑在热插和 daemon 重启后
+// 得到不同的 UUID，从而使已保存的布局失效。
+//
+// 选择规则：
+//  1. 同一 EDID 指纹只有一台已连接 X 输出时，直接取第一个匹配的 connector，
+//     与旧实现完全一致，避免健康机器升级后 UUID 改变、存量布局丢失；没有
+//     匹配的 connector 时 stdName 为空，回退到 X output 名。
+//  2. 同一 EDID 指纹有多台输出时，无法判断每台显示器物理上接在哪个 connector，
+//     全部直接回退到 X output 名，不分配 stdName。
+//
+// 第 2 条之所以整体回退，而不是逐个做候选匹配：同一指纹组的 X 输出前 128 字节
+// EDID 相同，各输出匹配到的 connector 候选列表因此相同；旧算法即便偏好与 X
+// output 同名的 connector，最终也必然让这些输出共享 (stdName, EDID 指纹) 而全部
+// 落到回退分支。提前直接回退与原结果等价，却不再依赖 connector 的探测进度和
+// 枚举顺序，同一拓扑的 UUID 因而保持稳定。组大小变化来自真实热插，属于固有行为。
+//
+// 返回 map[X 输出名]标准名；值为空表示回退到 X 输出名。
+func assignStdNames(infos []edidOwner, connectors []drmConnector) map[string]string {
+	fingerprintOwners := make(map[string]int, len(infos))
+	for _, info := range infos {
+		if !info.Connected || len(info.EDID) < 128 {
+			continue
+		}
+		fingerprintOwners[edidFingerprint(info.EDID)]++
 	}
 
-	stdName, err := getStdMonitorName(edid)
-	if err != nil {
-		return "", err
+	stdNames := make(map[string]string, len(infos))
+	for _, info := range infos {
+		if !info.Connected || len(info.EDID) < 128 {
+			continue
+		}
+
+		fingerprint := edidFingerprint(info.EDID)
+		if fingerprintOwners[fingerprint] > 1 {
+			logger.Debugf("monitor %v: EDID shared by %d X outputs, use X output name",
+				info.Name, fingerprintOwners[fingerprint])
+			continue
+		}
+
+		candidates := matchConnectorNames(connectors, info.EDID)
+		if len(candidates) == 0 {
+			logger.Debugf("monitor %v: no drm connector matches its EDID, use X output name", info.Name)
+			continue
+		}
+		// 同指纹只有一台 X 输出时不存在 UUID 冲突，保持旧实现取首候选，
+		// 否则健康机器升级后 UUID 会改变、存量布局丢失。
+		stdNames[info.Name] = candidates[0]
 	}
-	mm.stdNamesCache[name] = stdName
-	return stdName, nil
+	return stdNames
 }
 
 func (mm *xMonitorManager) refreshMonitorsCache() {
 	// NOTE: 不要加锁
 	monitors := make([]*MonitorInfo, 0, len(mm.outputs))
+
+	// 第一遍：读取所有输出的 EDID。标准名的歧义判定必须等 EDID 全部读完
+	// 后再统一进行，见 assignStdNames。
 	for outputId, outputInfo := range mm.outputs {
 		monitor := &MonitorInfo{
 			crtc:      outputInfo.Crtc,
@@ -475,21 +521,31 @@ func (mm *xMonitorManager) refreshMonitorsCache() {
 			logger.Warningf("get output %d edid failed: %v", outputId, err)
 		}
 
-		stdName := ""
-		if monitor.Connected {
-			stdName, err = mm.getStdMonitorName(monitor.Name, monitor.EDID)
-			if err != nil {
-				logger.Warningf("get monitor %v std name failed: %v", monitor.Name, err)
-			}
-		}
+		monitors = append(monitors, monitor)
+	}
 
-		monitor.UUID = getOutputUuid(monitor.Name, stdName, monitor.EDID)
+	// 多个输出被解析到同一个标准名时，相关输出回退到 X 输出名，
+	// 保证每台显示器的 UUID 各不相同。connector 列表每轮重新读取，
+	// 保证判定只取决于当前拓扑。
+	owners := make([]edidOwner, 0, len(monitors))
+	for _, monitor := range monitors {
+		owners = append(owners, edidOwner{
+			Name:      monitor.Name,
+			Connected: monitor.Connected,
+			EDID:      monitor.EDID,
+		})
+	}
+	stdNames := assignStdNames(owners, listSysDrmConnectors(sysDrmDir))
+
+	// 第二遍：填充 UUID 及其他依赖 EDID 的字段。
+	for _, monitor := range monitors {
+		monitor.UUID = getOutputUuid(monitor.Name, stdNames[monitor.Name], monitor.EDID)
 		monitor.UuidV0 = getOutputUuidV0(monitor.Name, monitor.EDID)
 		monitor.Manufacturer, monitor.Model = parseEdid(monitor.EDID)
 
-		availFillModes, err := mm.getOutputAvailableFillModes(outputId)
+		availFillModes, err := mm.getOutputAvailableFillModes(monitor.outputId())
 		if err != nil {
-			logger.Warningf("get output %d available fill modes failed: %v", outputId, err)
+			logger.Warningf("get output %d available fill modes failed: %v", monitor.outputId(), err)
 		}
 		monitor.AvailableFillModes = availFillModes
 
@@ -515,8 +571,6 @@ func (mm *xMonitorManager) refreshMonitorsCache() {
 			monitor.VirtualConnected = false
 			monitor.Enabled = false
 		}
-
-		monitors = append(monitors, monitor)
 	}
 
 	mm.monitorsCache = monitors
