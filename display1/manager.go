@@ -848,12 +848,9 @@ func (m *Manager) handleSysConfigUpdated(newSysConfig *SysRootConfig) {
 			// applySysMonitorConfigs 会在内部设置 fillMode
 			logger.Debug("fillModes changed, set fill mode for monitors")
 			monitors := m.getConnectedMonitors()
-			var primaryScreenFillMode = fillModeDefault
-			for _, config := range newMonitorCfgs {
-				if config.Primary {
-					primaryScreenFillMode = newCfg.FillModes[monitors.GetByName(config.Name).generateFillModeKey()]
-					break
-				}
+			primaryScreenFillMode := fillModeDefault
+			if key := primaryFillModeKey(monitors, newMonitorCfgs); key != "" {
+				primaryScreenFillMode = newCfg.FillModes[key]
 			}
 
 			go func() {
@@ -874,6 +871,26 @@ func (m *Manager) handleSysConfigUpdated(newSysConfig *SysRootConfig) {
 			}()
 		}
 	}
+}
+
+// primaryFillModeKey 返回主显示器对应的填充模式 key。
+// 配置里的 Name 可能为空或已过期，先按 Name 查找，再用 UUID 兜底；
+// 两种方式都找不到时跳过该条目，避免解引用 nil monitor。
+func primaryFillModeKey(monitors Monitors, configs SysMonitorConfigs) string {
+	for _, config := range configs {
+		if !config.Primary {
+			continue
+		}
+		monitor := monitors.GetByName(config.Name)
+		if monitor == nil {
+			monitor = monitors.GetByUuidAndNameOrUuid(config.UUID, config.Name)
+		}
+		if monitor == nil {
+			continue
+		}
+		return monitor.generateFillModeKey()
+	}
+	return ""
 }
 
 // initBuiltinMonitor 初始化内置显示器。
@@ -1710,8 +1727,8 @@ func (m *Manager) getMirrorConfigs(monitorsId monitorsId, monitors Monitors) (co
 		return configs, false, nil
 	}
 
-	if config := configs.getByUuid(primaryMonitor.uuid); config != nil && config.Enabled && !config.Primary {
-		configs.setPrimary(primaryMonitor.uuid)
+	if config := configs.getByUuidAndNameWithMonitor(primaryMonitor.uuid, primaryMonitor.Name, primaryMonitor); config != nil && config.Enabled && !config.Primary {
+		configs.setPrimaryConfig(config)
 		return configs, true, nil
 	}
 	return configs, false, nil
@@ -1919,7 +1936,12 @@ func (m *Manager) setPrimary(name string) error {
 			// modify configs
 			// TODO 这里为什么需要更新 Name？
 			updateSysMonitorConfigsName(configs, m.monitorMap)
-			configs.setPrimary(primaryMonitor.uuid)
+			if config := configs.getByUuidAndNameWithMonitor(primaryMonitor.uuid, primaryMonitor.Name, primaryMonitor); config != nil {
+				configs.setPrimaryConfig(config)
+			} else {
+				// 兼容旧配置：唯一 UUID 的既有行为保持不变。
+				configs.setPrimaryByUuidAndName(primaryMonitor.uuid, primaryMonitor.Name)
+			}
 		}
 
 		err := m.mm.setMonitorPrimary(primaryMonitor.ID)
@@ -2361,7 +2383,7 @@ func (m *Manager) applyChanges() error {
 
 	configs := m.getSuitableSysMonitorConfigs(m.DisplayMode, monitorsId, monitors)
 	for _, config := range configs {
-		monitor := monitors.GetByUuid(config.UUID)
+		monitor := monitors.GetByUuidAndNameOrUuid(config.UUID, config.Name)
 		if monitor == nil {
 			continue
 		}
@@ -2425,27 +2447,23 @@ func (m *Manager) cloneMonitorMapNoLock() map[uint32]*Monitor {
 	return result
 }
 
-func (m *Manager) applySysMonitorConfigs(mode byte, monitorsId monitorsId, monitorMap map[uint32]*Monitor, configs SysMonitorConfigs, options applyOptions) error {
-	if logger.GetLogLevel() == log.LevelDebug {
-		logger.Debugf("applySysMonitorConfigs configs: %s, options: %v", spew.Sdump(configs), options)
-	}
-
-	// 验证配置
-	enabledCount := 0
-	for _, config := range configs {
-		if config.Enabled {
-			enabledCount++
-		}
-	}
-	if enabledCount == 0 {
-		return errors.New("invalid configs: no enabled monitor")
-	}
-
-	var primaryMonitorID uint32
-	var enabledMonitors []*Monitor
+// configureMonitorsFromConfigs 把屏幕配置写入 monitorMap 中的显示器，返回主屏
+// ID 和使能的显示器列表。重复 UUID 且无法唯一匹配时保留显示器当前状态，
+// 避免把同一条配置的坐标套到多台显示器上，也避免禁用物理插着的显示器。
+func (m *Manager) configureMonitorsFromConfigs(monitorMap map[uint32]*Monitor, configs SysMonitorConfigs) (primaryMonitorID uint32, enabledMonitors []*Monitor) {
 	for _, monitor := range monitorMap {
-		monitorCfg := configs.getByUuid(monitor.uuid)
+		monitorCfg := configs.getByUuidAndNameWithMonitor(monitor.uuid, monitor.Name, monitor)
 		if monitorCfg == nil {
+			if configs.countByUuid(monitor.uuid) > 1 {
+				// 旧配置对同一 UUID 有多条，且 Name/几何都无法唯一确定。
+				// 不能把第一条配置的坐标套到多台显示器上，也不能因此禁用
+				// 物理插着的显示器：保留当前启用状态和坐标/模式，仅记录警告。
+				logger.Warningf("ambiguous duplicate uuid config for monitor %s (%s), keep current state", monitor.Name, monitor.uuid)
+				if monitor.Enabled {
+					enabledMonitors = append(enabledMonitors, monitor)
+				}
+				continue
+			}
 			logger.Debug("disable monitor", monitor)
 			monitor.Enabled = false
 		} else {
@@ -2474,6 +2492,26 @@ func (m *Manager) applySysMonitorConfigs(mode byte, monitorsId monitorsId, monit
 			}
 		}
 	}
+	return
+}
+
+func (m *Manager) applySysMonitorConfigs(mode byte, monitorsId monitorsId, monitorMap map[uint32]*Monitor, configs SysMonitorConfigs, options applyOptions) error {
+	if logger.GetLogLevel() == log.LevelDebug {
+		logger.Debugf("applySysMonitorConfigs configs: %s, options: %v", spew.Sdump(configs), options)
+	}
+
+	// 验证配置
+	enabledCount := 0
+	for _, config := range configs {
+		if config.Enabled {
+			enabledCount++
+		}
+	}
+	if enabledCount == 0 {
+		return errors.New("invalid configs: no enabled monitor")
+	}
+
+	primaryMonitorID, enabledMonitors := m.configureMonitorsFromConfigs(monitorMap, configs)
 
 	if primaryMonitorID == 0 {
 		primaryMonitor := m.getDefaultPrimaryMonitor(enabledMonitors)
@@ -2534,7 +2572,7 @@ func (m *Manager) applySysMonitorConfigs(mode byte, monitorsId monitorsId, monit
 			if err != nil {
 				logger.Warningf("call setBrightness err: %v, config.Name: %s", err, config.Name)
 				monitors := m.getConnectedMonitors()
-				monitor := monitors.GetByUuid(config.UUID)
+				monitor := monitors.GetByUuidAndNameOrUuid(config.UUID, config.Name)
 				// 插拔过程中存在异常monitor空
 				if monitor == nil {
 					logger.Warning("call GetByUuid failed: ", config.UUID)
@@ -2582,7 +2620,7 @@ func (m *Manager) getInheritedPrimaryMonitor(monitorsId monitorsId, monitors Mon
 		if !config.Primary {
 			continue
 		}
-		if monitor := monitors.GetByUuid(config.UUID); monitor != nil {
+		if monitor := monitors.GetByUuidAndNameOrUuid(config.UUID, config.Name); monitor != nil {
 			return monitor
 		}
 		break
