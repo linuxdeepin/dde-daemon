@@ -175,6 +175,9 @@ type Manager struct {
 	builtinMonitorMu         sync.Mutex
 	candidateBuiltinMonitors []*Monitor // 候补的
 
+	lidScaleMu      sync.Mutex
+	lidScalePending bool
+
 	monitorMap     map[uint32]*Monitor
 	monitorMapMu   sync.Mutex
 	mm             monitorManager
@@ -983,8 +986,10 @@ func monitorsRemove(monitors []*Monitor, id uint32) []*Monitor {
 }
 
 func (m *Manager) buildConfigForSingle(monitor *Monitor) SysMonitorConfigs {
-	if cfg := m.getLidClosedSingleConfig(monitor); cfg != nil {
-		return SysMonitorConfigs{cfg}
+	if !m.lidDisplayResetPending() {
+		if cfg := m.getLidClosedSingleConfig(monitor); cfg != nil {
+			return SysMonitorConfigs{cfg}
+		}
 	}
 	cfg := monitor.toBasicSysConfig()
 	cfg.Enabled = true
@@ -1071,13 +1076,30 @@ func (m *Manager) applyDisplayConfig(mode byte, monitorsId monitorsId, monitorMa
 		// 单屏情况
 		screenCfg := m.getSysScreenConfig(monitorsId)
 
-		needSaveCfg := false
-
 		monitorConfigs := screenCfg.getSingleMonitorConfigs()
-		if len(monitorConfigs) == 0 {
-			// 没有单屏配置
-			needSaveCfg = true
+		needSaveCfg := len(monitorConfigs) == 0
+		resetForLid := m.lidDisplayResetPending() && (needSaveCfg || !screenCfg.LidClosedConfigured)
+		if needSaveCfg && resetForLid {
+			// 显示方案已被清空时，不能继续恢复该外屏上一轮的缩放缓存。
+			m.userCfgMu.Lock()
+			if state := m.userConfig.LidScale; state != nil {
+				delete(state.Factors, monitors[0].uuid)
+				if state.ExternalUUID == monitors[0].uuid {
+					state.ExternalUUID = ""
+				}
+			}
+			m.userCfgMu.Unlock()
+		}
+		if needSaveCfg || resetForLid {
+			// 合盖只临时使用默认显示参数，不覆盖已有 Single 方案及亮度。
+			previous := monitorConfigs.getByUuid(monitors[0].uuid)
 			monitorConfigs = m.buildConfigForSingle(monitors[0])
+			if resetForLid {
+				monitorConfigs[0].Brightness = monitors[0].Brightness
+				if previous != nil {
+					monitorConfigs[0].Brightness = previous.Brightness
+				}
+			}
 		}
 
 		// 应用配置
@@ -1088,6 +1110,7 @@ func (m *Manager) applyDisplayConfig(mode byte, monitorsId monitorsId, monitorMa
 		}
 		if needSaveCfg {
 			screenCfg.setSingleMonitorConfigs(monitorConfigs)
+			screenCfg.LidClosedConfigured = false
 			m.setSysScreenConfig(monitorsId, screenCfg)
 			err = m.saveSysConfig("single")
 			if err != nil {
@@ -2372,6 +2395,14 @@ func (m *Manager) save() (err error) {
 	}
 	if len(monitors) == 1 {
 		screenCfg.setSingleMonitorConfigs(configs)
+		if builtin := m.getBuiltinMonitor(); builtin != nil && builtin.ID != monitors[0].ID {
+			builtin.PropsMu.RLock()
+			closed := builtin.lidClosed
+			builtin.PropsMu.RUnlock()
+			if closed {
+				screenCfg.LidClosedConfigured = true
+			}
+		}
 	} else {
 		uuid := getOnlyOneMonitorUuid(m.DisplayMode, monitors)
 		screenCfg.setMonitorConfigs(m.DisplayMode, uuid, configs)
@@ -2682,6 +2713,8 @@ func (m *Manager) applySysMonitorConfigs(mode byte, monitorsId monitorsId, monit
 	if err != nil {
 		logger.Warning(err)
 	}
+
+	m.applyLidScale(monitorMap)
 
 	return nil
 }
@@ -3853,6 +3886,21 @@ func (m *Manager) tryToChangeScaleFactor(monitorWidth, monitorHeight uint16) {
 	// x 下拔掉显示器会触发更新操作，高宽均为0
 	if monitorWidth == 0 || monitorHeight == 0 || !m.dsAutoChangeScaleEnabled {
 		return
+	}
+	// 合盖初始化期间由最终显示配置统一设置缩放，避免中间分辨率事件覆盖结果。
+	if m.lidDisplayResetPending() {
+		return
+	}
+	if builtin := m.getBuiltinMonitor(); builtin != nil {
+		m.userCfgMu.Lock()
+		hasExternalScale := m.userConfig.LidScale != nil && m.userConfig.LidScale.ExternalUUID != ""
+		m.userCfgMu.Unlock()
+		builtin.PropsMu.RLock()
+		restoring := hasExternalScale && !builtin.lidClosed
+		builtin.PropsMu.RUnlock()
+		if restoring {
+			return
+		}
 	}
 
 	if m.xsManager == nil {
