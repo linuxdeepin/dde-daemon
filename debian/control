@@ -3,7 +3,7 @@ Section: admin
 Priority: optional
 Maintainer: Deepin Packages Builder <packages@deepin.com>
 Build-Depends:
- dde-api-dev (>> 3.17.1+),
+ dde-api-dev (>= 6.2.2),
  debhelper-compat (= 11),
  deepin-desktop-schemas,
  deepin-gettext-tools,
