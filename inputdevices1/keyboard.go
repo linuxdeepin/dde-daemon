@@ -20,6 +20,7 @@ import (
 	"github.com/linuxdeepin/dde-api/dxinput"
 	"github.com/linuxdeepin/dde-daemon/common/dconfig"
 	ddbus "github.com/linuxdeepin/dde-daemon/dbus"
+	"github.com/linuxdeepin/dde-daemon/inputdevices1/internal/inputmanager"
 	accounts "github.com/linuxdeepin/go-dbus-factory/system/org.deepin.dde.accounts1"
 	"github.com/linuxdeepin/go-lib/dbusutil"
 	"github.com/linuxdeepin/go-lib/dbusutil/proxy"
@@ -56,12 +57,6 @@ const (
 	kbdSystemConfig = "/etc/default/keyboard"
 	qtDefaultConfig = ".config/Trolltech.conf"
 	cmdSetKbd       = "/usr/bin/setxkbmap"
-
-	// Treeland keyboard layout DConfig
-	treelandAppID         = "org.deepin.dde.treeland"
-	treelandSeatName      = "org.deepin.dde.treeland.user.seat"
-	treelandKeyXkbLayout  = "xkbLayout"
-	treelandKeyXkbVariant = "xkbVariant"
 )
 
 type Keyboard struct {
@@ -96,8 +91,7 @@ type Keyboard struct {
 	devInfos       Keyboards
 	dsgInputConfig *dconfig.DConfig
 
-	// treelandSeatConfig 用于在 Treeland 环境下跨 app 写入 user seat DConfig
-	treelandSeatConfig *dconfig.DConfig
+	treelandLayoutMu sync.Mutex
 }
 
 func newKeyboard(service *dbusutil.Service) *Keyboard {
@@ -125,11 +119,6 @@ func newKeyboard(service *dbusutil.Service) *Keyboard {
 		if err != nil {
 			logger.Error("failed to get X conn:", err)
 			return nil
-		}
-	} else {
-		kbd.treelandSeatConfig, err = dconfig.NewDConfig(treelandAppID, treelandSeatName, "")
-		if err != nil {
-			logger.Warning("failed to init treeland seat dconfig:", err)
 		}
 	}
 
@@ -298,14 +287,14 @@ func (kbd *Keyboard) handleDeviceChanged() {
 }
 
 func (kbd *Keyboard) applyLayout() {
+	if hasTreeLand {
+		kbd.applyLayoutTreeLand()
+		return
+	}
+
 	kbd.PropsMu.RLock()
 	currentLayout := kbd.CurrentLayout.Get()
 	kbd.PropsMu.RUnlock()
-
-	if hasTreeLand {
-		kbd.applyLayoutTreeLand(currentLayout)
-		return
-	}
 
 	err := applyLayout(currentLayout)
 	if err != nil {
@@ -583,12 +572,12 @@ func applyLayout(value string) error {
 	return cmd.Run()
 }
 
-func (kbd *Keyboard) applyLayoutTreeLand(value string) {
-	if kbd.treelandSeatConfig == nil {
-		logger.Warning("treeland seat dconfig is nil, skip applying layout")
-		return
-	}
-
+func (kbd *Keyboard) applyLayoutTreeLand() {
+	kbd.treelandLayoutMu.Lock()
+	defer kbd.treelandLayoutMu.Unlock()
+	kbd.PropsMu.RLock()
+	value := kbd.CurrentLayout.Get()
+	kbd.PropsMu.RUnlock()
 	array := strings.Split(value, layoutDelim)
 	if len(array) != 2 {
 		logger.Warningf("invalid layout: %s", value)
@@ -604,15 +593,8 @@ func (kbd *Keyboard) applyLayoutTreeLand(value string) {
 		}
 	}
 
-	err := kbd.treelandSeatConfig.SetValue(treelandKeyXkbLayout, layout)
-	if err != nil {
-		logger.Warning("failed to set treeland xkbLayout:", err)
-		return
-	}
-
-	err = kbd.treelandSeatConfig.SetValue(treelandKeyXkbVariant, variant)
-	if err != nil {
-		logger.Warning("failed to set treeland xkbVariant:", err)
+	if err := inputmanager.SetKeyboardLayout(layout, variant); err != nil {
+		logger.Warningf("failed to set Treeland layout to %q: %v", value, err)
 	}
 }
 
