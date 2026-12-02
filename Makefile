@@ -56,6 +56,7 @@ TEST = \
     ${GOPKG_PREFIX}/image_effect1 \
     ${GOPKG_PREFIX}/inputdevices1 \
     ${GOPKG_PREFIX}/inputdevices1/iso639 \
+    ${GOPKG_PREFIX}/inputdevices1/internal/inputmanager \
     ${GOPKG_PREFIX}/langselector1 \
     ${GOPKG_PREFIX}/lastore1 \
     ${GOPKG_PREFIX}/loader \
@@ -109,6 +110,15 @@ BINARIES =  \
 LANGUAGES = $(basename $(notdir $(wildcard misc/po/*.po)))
 
 all: build
+
+WAYLAND_SCANNER ?= go run ../dde-api/cmd/go-wayland-scanner/main.go
+TREELAND_INPUT_MANAGER_XML ?= /usr/share/treeland-protocols/treeland-input-manager-unstable-v1.xml
+
+.PHONY: generate-treeland-input-manager
+generate-treeland-input-manager:
+	$(WAYLAND_SCANNER) -package inputmanager \
+		-o inputdevices1/internal/inputmanager/wayland-treeland-input-manager-unstable-v1-client-protocol.go \
+		"$(TREELAND_INPUT_MANAGER_XML)"
 
 prepare:
 	@mkdir -p out/bin
