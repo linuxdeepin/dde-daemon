@@ -1,0 +1,33 @@
+{
+  "magic": "dsg.config.meta",
+  "version": "1.0",
+  "contents": {
+    "app-id": {
+      "value": "deepin-terminal",
+      "serial": 0,
+      "flags": [],
+      "name": "app id",
+      "description": "Desktop file id of the default terminal application",
+      "permissions": "readwrite",
+      "visibility": "private"
+    },
+    "exec": {
+      "value": "deepin-terminal",
+      "serial": 0,
+      "flags": [],
+      "name": "Terminal application",
+      "description": "Terminal program to use when starting applications that require one.",
+      "permissions": "readwrite",
+      "visibility": "private"
+    },
+    "exec-arg": {
+      "value": "-e",
+      "serial": 0,
+      "flags": [],
+      "name": "Exec Arguments",
+      "description": "Argument used to execute programs in the terminal defined by the 'exec' key.",
+      "permissions": "readwrite",
+      "visibility": "private"
+    }
+  }
+}
