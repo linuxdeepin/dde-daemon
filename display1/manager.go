@@ -442,20 +442,24 @@ func newManager(service *dbusutil.Service) *Manager {
 		}
 		logger.Debug("session active changed", active)
 
-		pendingApply := m.setSessionActive(active)
 		if !active {
+			m.setSessionActive(false)
 			m.holdAutoBrightness()
 			return
 		}
-		m.resumeAutoBrightness()
 		if m.syncLidState() {
 			m.updateMonitorsId(nil)
 		}
-		if m.newSysCfg != nil {
-			m.handleSysConfigUpdated(m.newSysCfg)
+		// Publish the queued system configuration before any deferred output
+		// change is allowed to apply a layout in the foreground session.
+		newSysConfig := m.newSysCfg
+		if newSysConfig != nil {
+			m.handleSysConfigUpdated(newSysConfig)
 			m.newSysCfg = nil
 		}
-		if pendingApply {
+		pendingApply := m.setSessionActive(true)
+		m.resumeAutoBrightness()
+		if pendingApply || (newSysConfig == nil && m.needsDisplayModeRestore(m.configuredDisplayMode())) {
 			go m.delayApplyConfig()
 		}
 
@@ -783,6 +787,9 @@ func (m *Manager) handleSysConfigUpdated(newSysConfig *SysRootConfig) {
 		// 具体配置没有任何改变
 		logger.Debug("cfg eq")
 		setCfg()
+		if m.needsDisplayModeRestore(newCfg.DisplayMode) {
+			go m.restoreDisplayMode()
+		}
 		return
 	}
 
@@ -808,17 +815,9 @@ func (m *Manager) handleSysConfigUpdated(newSysConfig *SysRootConfig) {
 
 	setCfg()
 
-	if !displayModeEq {
-		// displayMode 改变了
-		logger.Debug("displayMode changed")
-		go func() {
-			err := m.applyDisplayConfig(newCfg.DisplayMode, monitorsId, monitorMap, false, nil)
-			if err != nil {
-				logger.Warning(err)
-				return
-			}
-			m.setPropDisplayMode(newCfg.DisplayMode)
-		}()
+	if !displayModeEq || m.needsDisplayModeRestore(newCfg.DisplayMode) {
+		logger.Debug("restore configured display mode")
+		go m.restoreDisplayMode()
 		return
 	}
 
@@ -1193,6 +1192,9 @@ func (m *Manager) deferApplyConfig() bool {
 }
 
 func (m *Manager) delayApplyConfig() {
+	m.applySaveMu.Lock()
+	defer m.applySaveMu.Unlock()
+
 	if m.deferApplyConfig() {
 		logger.Debug("defer display config until session is active")
 		return
@@ -1215,7 +1217,7 @@ func (m *Manager) delayApplyConfig() {
 		// 这个 time.Since(delay.time) 一般是 1.5s 左右。
 		opts := getSwitchModeOptions(delay.mode, delay.name)
 		logger.Debugf("delay call switchModeAux, delaySwitchMode: %+v", delay)
-		err := m.switchModeAux(delay.mode, delay.oldMode, monitorsId, monitorMap, true, opts)
+		err := m.switchModeAux(delay.mode, monitorsId, monitorMap, true, opts)
 		if err != nil {
 			logger.Warning("switch mode failed:", err)
 		}
@@ -1229,9 +1231,7 @@ func (m *Manager) delayApplyConfig() {
 	} else {
 		logger.Debugf("delay call applyConfig, monitorsId: %v, options: %v", monitorsId, options)
 
-		m.applySaveMu.Lock()
 		paths = m.applyConfig(true, options)
-		m.applySaveMu.Unlock()
 	}
 
 	logger.Debug("update prop Monitors:", paths)
@@ -1253,16 +1253,53 @@ func (m *Manager) setDelayApplyOptions(options applyOptions) {
 	m.PropsMu.Unlock()
 }
 
+func (m *Manager) configuredDisplayMode() byte {
+	m.sysConfig.mu.Lock()
+	defer m.sysConfig.mu.Unlock()
+	return m.sysConfig.Config.DisplayMode
+}
+
+func (m *Manager) displayModeForApply(connectedCount int) byte {
+	if connectedCount > 1 {
+		// An output change must reapply the requested mode. The session mode
+		// can still be the last mode applied before a temporary single screen.
+		mode := m.configuredDisplayMode()
+		switch mode {
+		case DisplayModeMirror, DisplayModeExtend, DisplayModeOnlyOne:
+			return mode
+		}
+	}
+
+	// Preserve the previous mode selection for single-screen settings such as
+	// color temperature, and when no supported system mode is available.
+	m.PropsMu.RLock()
+	defer m.PropsMu.RUnlock()
+	return m.DisplayMode
+}
+
+func (m *Manager) needsDisplayModeRestore(configuredMode byte) bool {
+	m.PropsMu.RLock()
+	modeChanged := m.DisplayMode != configuredMode
+	m.PropsMu.RUnlock()
+	return modeChanged && len(m.getConnectedMonitors()) > 1
+}
+
+func (m *Manager) restoreDisplayMode() {
+	m.applySaveMu.Lock()
+	defer m.applySaveMu.Unlock()
+
+	if !m.deferApplyConfig() {
+		m.applyConfig(false, nil)
+	}
+}
+
 // applyConfig 应用显示配置，允许根据实际情况自动切换模式。
 func (m *Manager) applyConfig(setColorTemp bool, options applyOptions) (paths []dbus.ObjectPath) {
 	monitorMap := m.cloneMonitorMap()
 	monitors := getConnectedMonitors(monitorMap)
 	monitorsId := monitors.getMonitorsId()
-	logger.Debugf("applyConfig monitorsId: %v, options: %v", monitorsId, options)
-
-	m.PropsMu.RLock()
-	displayMode := m.DisplayMode
-	m.PropsMu.RUnlock()
+	displayMode := m.displayModeForApply(len(monitors))
+	logger.Debugf("applyConfig monitorsId: %v, display mode: %d, options: %v", monitorsId, displayMode, options)
 
 	err := m.applyDisplayConfig(displayMode, monitorsId, monitorMap, setColorTemp, options)
 	if err != nil {
@@ -2207,7 +2244,7 @@ func (m *Manager) applyModeOnlyOne(monitorsId monitorsId, monitorMap map[uint32]
 	return
 }
 
-func (m *Manager) switchModeAux(mode, oldMode byte, monitorsId monitorsId, monitorMap map[uint32]*Monitor,
+func (m *Manager) switchModeAux(mode byte, monitorsId monitorsId, monitorMap map[uint32]*Monitor,
 	setColorTemp bool, options applyOptions) (err error) {
 
 	err = m.applyDisplayConfig(mode, monitorsId, monitorMap, setColorTemp, options)
@@ -2215,17 +2252,16 @@ func (m *Manager) switchModeAux(mode, oldMode byte, monitorsId monitorsId, monit
 		logger.Warning(err)
 		return err
 	}
-	if oldMode != mode {
+	m.sysConfig.mu.Lock()
+	if m.sysConfig.Config.DisplayMode != mode {
 		// 保存设置
-		m.sysConfig.mu.Lock()
 		m.sysConfig.Config.DisplayMode = mode
 		err = m.saveSysConfigNoLock("switch mode")
-		m.sysConfig.mu.Unlock()
-
-		if err != nil {
-			logger.Warning(err)
-			return err
-		}
+	}
+	m.sysConfig.mu.Unlock()
+	if err != nil {
+		logger.Warning(err)
+		return err
 	}
 
 	// 埋点：设置显示模式时记录
@@ -2235,13 +2271,15 @@ func (m *Manager) switchModeAux(mode, oldMode byte, monitorsId monitorsId, monit
 }
 
 type delaySwitchMode struct {
-	mode, oldMode byte
-	name          string
-	time          time.Time
+	mode byte
+	name string
+	time time.Time
 }
 
 func (m *Manager) switchMode(mode byte, name string) (err error) {
-	oldMode := m.DisplayMode
+	m.applySaveMu.Lock()
+	defer m.applySaveMu.Unlock()
+
 	monitorMap := m.cloneMonitorMap()
 	monitors := getConnectedMonitors(monitorMap)
 
@@ -2252,10 +2290,9 @@ func (m *Manager) switchMode(mode byte, name string) (err error) {
 		if m.prevNumMonitors >= 2 && time.Since(m.prevNumMonitorsUpdatedAt) < 1*time.Second {
 			// 距离上次显示器数量改变发生时间小于 1s，表示突发显示器断开事件。
 			m.delaySwitchMode = &delaySwitchMode{
-				mode:    mode,
-				oldMode: oldMode,
-				name:    name,
-				time:    time.Now(),
+				mode: mode,
+				name: name,
+				time: time.Now(),
 			}
 			logger.Debugf("switchMode set delaySwitchMode %+v, time: %v", m.delaySwitchMode, m.delaySwitchMode.time)
 		}
@@ -2278,7 +2315,7 @@ func (m *Manager) switchMode(mode byte, name string) (err error) {
 
 	monitorsId := monitors.getMonitorsId()
 	options := getSwitchModeOptions(mode, name)
-	err = m.switchModeAux(mode, oldMode, monitorsId, monitorMap, true, options)
+	err = m.switchModeAux(mode, monitorsId, monitorMap, true, options)
 	if err != nil {
 		applyErr, ok := err.(*applyFailed)
 		if ok && applyErr.reason == reasonNumChanged {
@@ -2655,7 +2692,9 @@ func (m *Manager) applySysMonitorConfigs(mode byte, monitorsId monitorsId, monit
 
 	// NOTE: DisplayMode 属性改变信号应该在设置各个 Monitor 的属性之后，否则会引发前端 dcc 的 bug。
 	if mode != DisplayModeInvalid {
+		m.PropsMu.Lock()
 		m.setPropDisplayMode(mode)
+		m.PropsMu.Unlock()
 	}
 
 	// 不能放在线程中设置亮度，因为后续在设置色温的时候亮度可能还没有设置完成，这时亮度的属性值还没有真正的改变
