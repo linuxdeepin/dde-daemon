@@ -10,17 +10,18 @@ import (
 	"os/exec"
 
 	"github.com/godbus/dbus/v5"
+	"github.com/linuxdeepin/dde-daemon/common/dconfig"
 	appmanager "github.com/linuxdeepin/go-dbus-factory/session/org.deepin.dde.application1"
 	newAppmanager "github.com/linuxdeepin/go-dbus-factory/session/org.desktopspec.applicationmanager1"
-	gio "github.com/linuxdeepin/go-gir/gio-2.0"
 	"github.com/linuxdeepin/go-lib/appinfo/desktopappinfo"
 	"github.com/linuxdeepin/go-lib/dbusutil"
 )
 
 const (
-	gsSchemaDefaultTerminal = "com.deepin.desktop.default-applications.terminal"
-	gsKeyAppId              = "app-id"
-	gsKeyExec               = "exec"
+	dconfigAppID      = "org.deepin.dde.daemon"
+	dconfigTerminalID = "org.deepin.dde.daemon.terminal"
+	dconfigKeyAppID   = "app-id"
+	dconfigKeyExec    = "exec"
 )
 
 const (
@@ -51,11 +52,29 @@ func init() {
 	log.SetFlags(log.Lshortfile)
 }
 
-func main() {
-	settings := gio.NewSettings(gsSchemaDefaultTerminal)
-	defer settings.Unref()
+func getTerminalConfig() (appID, execName string) {
+	cfg, err := dconfig.NewDConfig(dconfigAppID, dconfigTerminalID, "")
+	if err != nil {
+		log.Println("warning: get terminal dconfig failed:", err)
+		return "", ""
+	}
 
-	appId := settings.GetString(gsKeyAppId)
+	appID, err = cfg.GetValueString(dconfigKeyAppID)
+	if err != nil {
+		log.Println("warning: get terminal app id failed:", err)
+		appID = ""
+	}
+
+	execName, err = cfg.GetValueString(dconfigKeyExec)
+	if err != nil {
+		log.Println("warning: get terminal exec failed:", err)
+		execName = ""
+	}
+	return appID, execName
+}
+
+func main() {
+	appId, termExec := getTerminalConfig()
 	appInfo := desktopappinfo.NewDesktopAppInfo(appId)
 
 	if len(os.Args) == 1 {
@@ -114,7 +133,6 @@ func main() {
 		}
 	} else {
 		// define -e option
-		termExec := settings.GetString(gsKeyExec)
 		termPath, _ := exec.LookPath(termExec)
 		if termPath == "" {
 			// try again
