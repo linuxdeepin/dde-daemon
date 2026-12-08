@@ -1,3 +1,13 @@
+dde-daemon (6.1.111.1) unstable; urgency=medium
+
+  * feat(accounts1): support autologin configuration for DDM
+  * feat: persist mute state per audio device port
+  * chore: Sync release-line guard template
+  * fix(display): keep identical-EDID monitors distinct and migrate old
+    layouts
+
+ -- Ivy233 <wangjinrun@uniontech.com>  Tue, 08 Dec 2026 13:28:29 +0800
+
 dde-daemon (6.1.111) unstable; urgency=medium
 
   * fix: 唤醒后保持节能模式下用户设置的亮度值
