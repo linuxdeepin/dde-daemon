@@ -5,6 +5,7 @@
 package display1
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -149,6 +150,7 @@ type monitorManager interface {
 	setHooks(hooks monitorManagerHooks)
 	getMonitors() []*MonitorInfo
 	getMonitor(id uint32) *MonitorInfo
+	getOutputConnectorType(output randr.Output) (string, error)
 	apply(monitorsId monitorsId, monitorMap map[uint32]*Monitor, prevScreenSize screenSize, options applyOptions, fillModes map[string]string, primaryMonitorID uint32, displayMode byte) error
 	setMonitorPrimary(monitorId uint32) error
 	setMonitorFillMode(monitor *Monitor, fillMode string) error
@@ -1102,6 +1104,34 @@ func (mm *xMonitorManager) getOutputEdid(output randr.Output) ([]byte, error) {
 		return nil, err
 	}
 	return reply.Value, nil
+}
+
+// getOutputConnectorType 读取 RandR 的 ConnectorType 属性（type 为 ATOM，值是连接器类型名的原子，
+// 例如 "Panel"/"eDP"/"HDMI"/"DisplayPort"）。这是驱动给出的物理连接器类型，与输出名、输出 ID 无关，
+// 比按输出名猜测可靠（NVIDIA 会把 eDP 内屏命名成 "DP-N"）。
+func (mm *xMonitorManager) getOutputConnectorType(output randr.Output) (string, error) {
+	atomConnectorType, err := mm.xConn.GetAtom("ConnectorType")
+	if err != nil {
+		return "", err
+	}
+	reply, err := randr.GetOutputProperty(mm.xConn, output,
+		atomConnectorType, 0,
+		0, 4, false, false).Reply(mm.xConn)
+	if err != nil {
+		return "", err
+	}
+	if reply == nil || len(reply.Value) < 4 {
+		return "", fmt.Errorf("ConnectorType is empty")
+	}
+	value := binary.LittleEndian.Uint32(reply.Value)
+	if reply.Type == x.AtomAtom {
+		name, err := mm.xConn.GetAtomName(x.Atom(value))
+		if err != nil {
+			return "", err
+		}
+		return name, nil
+	}
+	return "", fmt.Errorf("unsupported ConnectorType type: %v", reply.Type)
 }
 
 func (mm *xMonitorManager) getScreenResources(xConn *x.Conn) (*randr.GetScreenResourcesReply, error) {
