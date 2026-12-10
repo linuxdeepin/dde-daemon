@@ -1,3 +1,38 @@
+dde-daemon (6.3.0) unstable; urgency=medium
+
+  * feat(accounts1): support autologin configuration for DDM
+  * feat: persist mute state per audio device port
+  * chore: remove unused appearance preview SVGs
+  * feat: read sample NTP server list from dconfig
+  * fix: authorize timedate setters via security-loader
+  * fix: authorize secret question queries and limit guessing
+  * fix: authorize grub2 gfxmode detection
+  * fix: serialize gfxmode setters with detection startup
+  * fix(security): harden GetSecretKey and redact logs
+  * chore: Sync by
+    https://github.com/linuxdeepin/.github/commit/88d36aea6c90c8d1de4d42
+    c68aebbf72bcb80b1c
+  * fix: authorize Plymouth theme changes
+  * fix: restore plymouth theme when initramfs rebuild fails
+  * fix: authorize greeter theme updates with polkit
+  * fix: authorize password hint writes
+  * fix: authorize GetReminderInfo
+  * fix: make internal daemon DConfig keys private
+  * chore: Sync release-line guard template
+  * fix: restore closed-lid output on session activation
+  * fix: initialize closed-lid displays before user login
+  * fix: honor closed-lid state in the login greeter
+  * test: remove root-unfriendly secret store failure test
+  * fix(accounts): close login options on user notice
+  * fix: set Xorg fake screen refresh rate to 30 Hz
+  * fix(inputdevices): set Treeland layout via Wayland
+  * fix: preserve display settings across lid transitions
+  * feat(audio1): add AI noise reduction support
+  * refactor(default-terminal): migrate default terminal config to
+    DConfig
+
+ -- Fangxun Zhao <zhaofangxun@uniontech.com>  Thu, 10 Dec 2026 17:30:00 +0800
+
 dde-daemon (6.1.111) unstable; urgency=medium
 
   * fix: 唤醒后保持节能模式下用户设置的亮度值
