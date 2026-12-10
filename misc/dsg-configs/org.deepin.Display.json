@@ -167,6 +167,28 @@
       "permissions": "readwrite",
       "visibility": "public"
     },
+    "kwin-black-screen-on-apply": {
+      "value": true,
+      "serial": 0,
+      "flags": [],
+      "name": "KWin black screen on apply",
+      "name[zh_CN]": "应用显示配置时KWin黑屏",
+      "description": "Use KWin black screen when applying a display configuration",
+      "description[zh_CN]": "应用显示配置时使用KWin黑屏掩盖CRTC切换闪烁",
+      "permissions": "readwrite",
+      "visibility": "private"
+    },
+    "kwin-black-screen-on-apply-delay": {
+      "value": 2500,
+      "serial": 0,
+      "flags": [],
+      "name": "KWin black screen on apply delay",
+      "name[zh_CN]": "应用显示配置时KWin黑屏时长",
+      "description": "Milliseconds KWin keeps the screen black after a CRTC is disabled",
+      "description[zh_CN]": "CRTC禁用后KWin保持黑屏的毫秒数",
+      "permissions": "readwrite",
+      "visibility": "private"
+    },
     "customDisplayMode": {
       "value": 1,
       "serial": 0,

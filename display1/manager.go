@@ -94,6 +94,10 @@ const (
 	DSettingsAutoChangeScaleEnabled      = "autoChangeScaleEnabled"
 	DSettingsKeyCanSetBrightnessDelay    = "can-set-brightness-delay-interval"
 
+	// 应用显示配置时触发 KWin 黑屏,掩盖 CRTC 切换闪烁
+	DSettingsKeyKWinBlackScreenOnApply      = "kwin-black-screen-on-apply"
+	DSettingsKeyKWinBlackScreenOnApplyDelay = "kwin-black-screen-on-apply-delay"
+
 	// 统一亮度过渡配置
 	DSettingsKeyTransitionEnabled         = "transition-enabled"
 	DSettingsKeyTransitionDuration        = "transition-duration"
@@ -112,6 +116,7 @@ const (
 	defaultTemperatureMode       = ColorTemperatureModeNone
 	defaultTemperatureManual     = 6500 // 默认色温.主要用于配置缺失、不开启色温、配置的值超出范围的默认值
 	defaultRotateScreenTimeDelay = 500
+	maxKWinBlackScreenDelayMs    = 60000
 
 	touchscreenDialogCooldownSeconds = 5 // Seconds to wait for window manager ready
 	cmdTouchscreenDialogBin          = "/usr/lib/deepin-daemon/dde-touchscreen-dialog"
@@ -207,6 +212,10 @@ type Manager struct {
 	applySaveMu              sync.Mutex
 	inApply                  bool
 	futureConfig             monitorsFutureConfig
+
+	kwinBlackScreenOnApplyMu      sync.RWMutex
+	kwinBlackScreenOnApply        bool
+	kwinBlackScreenOnApplyDelayMs uint32
 
 	// dbusutil-gen: equal=objPathsEqual
 	Monitors []dbus.ObjectPath
@@ -540,6 +549,10 @@ func (m *Manager) initDConfig(sysBus *dbus.Conn) {
 			m.getCurrentCustomId()
 		case DSettingsKeyRotateScreenTimeDelay:
 			m.getRotateScreenTimeDelay()
+		case DSettingsKeyKWinBlackScreenOnApply:
+			m.getKWinBlackScreenOnApply()
+		case DSettingsKeyKWinBlackScreenOnApplyDelay:
+			m.getKWinBlackScreenOnApplyDelay()
 		case DSettingsAutoChangeScaleEnabled:
 			m.getAutoChangeScaleEnabled()
 		case DSettingsKeyCanSetBrightnessDelay:
@@ -571,6 +584,8 @@ func (m *Manager) loadInitialConfigValues() {
 	m.getCurrentCustomId()
 	m.getRotateScreenTimeDelay()
 	m.getBrightnessDelaySet()
+	m.getKWinBlackScreenOnApply()
+	m.getKWinBlackScreenOnApplyDelay()
 	// ColorTemperatureManual will be loaded from user config via applyColorTempConfig()
 	m.getAutoChangeScaleEnabled()
 	m.initBacklightCurve()
@@ -633,6 +648,57 @@ func (m *Manager) getRotateScreenTimeDelay() {
 	}
 	m.rotateScreenTimeDelay = int32(v.Value().(int64))
 	logger.Info("Rotate Screen Time Delay:", m.rotateScreenTimeDelay)
+}
+
+func (m *Manager) getKWinBlackScreenOnApply() {
+	v, err := m.displayConfigMgr.Value(0, DSettingsKeyKWinBlackScreenOnApply)
+	if err != nil {
+		logger.Warning(err)
+		return
+	}
+	enabled, ok := v.Value().(bool)
+	if !ok {
+		logger.Warning("kwin-black-screen-on-apply is not bool type")
+		return
+	}
+	m.setKWinBlackScreenOnApply(enabled)
+	logger.Info("KWin black screen on apply:", enabled)
+}
+
+func (m *Manager) getKWinBlackScreenOnApplyDelay() {
+	v, err := m.displayConfigMgr.Value(0, DSettingsKeyKWinBlackScreenOnApplyDelay)
+	if err != nil {
+		logger.Warning(err)
+		return
+	}
+	delayMs, ok := parseKWinBlackScreenDelay(v.Value())
+	if !ok {
+		return
+	}
+	m.setKWinBlackScreenOnApplyDelay(uint32(delayMs))
+	logger.Info("KWin black screen on apply delay:", delayMs)
+}
+
+func parseKWinBlackScreenDelay(value interface{}) (int64, bool) {
+	var delayMs int64
+	switch value := value.(type) {
+	case float64:
+		if math.IsNaN(value) || math.IsInf(value, 0) || math.Trunc(value) != value {
+			logger.Warning("kwin-black-screen-on-apply-delay is not a valid number:", value)
+			return 0, false
+		}
+		delayMs = int64(value)
+	case int64:
+		delayMs = value
+	default:
+		logger.Warning("kwin-black-screen-on-apply-delay is not a number")
+		return 0, false
+	}
+	if delayMs < 0 || delayMs > int64(maxKWinBlackScreenDelayMs) {
+		logger.Warning("kwin-black-screen-on-apply-delay is out of range:", delayMs)
+		return 0, false
+	}
+	return delayMs, true
 }
 
 func (m *Manager) getDisplayMode() uint8 {
@@ -1991,7 +2057,14 @@ func (m *Manager) apply(monitorsId monitorsId, monitorMap map[uint32]*Monitor, o
 
 	// NOTE: 应该限制只有 Manager.apply 才能调用 mm.apply
 	m.applyMu.Lock()
+	kwinBlackScreenOnApply, kwinBlackScreenDelay := m.getKWinBlackScreenOnApplyConfig()
+	if kwinBlackScreenOnApply {
+		m.startKWinBlackScreen(kwinBlackScreenDelay)
+	}
 	err := m.mm.apply(monitorsId, monitorMap, prevScreenSize, options, m.sysConfig.Config.FillModes, primaryMonitorID, displayMode)
+	if err != nil && kwinBlackScreenOnApply {
+		m.stopKWinBlackScreen()
+	}
 	m.applyMu.Unlock()
 
 	m.setInApply(false)
@@ -2013,6 +2086,47 @@ func (m *Manager) setInApply(value bool) {
 	m.PropsMu.Lock()
 	m.inApply = value
 	m.PropsMu.Unlock()
+}
+
+func (m *Manager) getKWinBlackScreenOnApplyConfig() (bool, uint32) {
+	m.kwinBlackScreenOnApplyMu.RLock()
+	defer m.kwinBlackScreenOnApplyMu.RUnlock()
+	return m.kwinBlackScreenOnApply, m.kwinBlackScreenOnApplyDelayMs
+}
+
+func (m *Manager) setKWinBlackScreenOnApply(value bool) {
+	m.kwinBlackScreenOnApplyMu.Lock()
+	m.kwinBlackScreenOnApply = value
+	m.kwinBlackScreenOnApplyMu.Unlock()
+}
+
+func (m *Manager) setKWinBlackScreenOnApplyDelay(delay uint32) {
+	m.kwinBlackScreenOnApplyMu.Lock()
+	m.kwinBlackScreenOnApplyDelayMs = delay
+	m.kwinBlackScreenOnApplyMu.Unlock()
+}
+
+func (m *Manager) startKWinBlackScreen(delay uint32) {
+	if delay == 0 {
+		return
+	}
+	logger.Debug("startKWinBlackScreen delay : ", delay)
+	inters := m.service.Conn().Object("org.kde.KWin", "/BlackScreen")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := inters.CallWithContext(ctx, "org.kde.kwin.BlackScreen.start", 0, uint(delay)).Err; err != nil {
+		logger.Warningf("failed to start KWin black screen for %d ms: %v", delay, err)
+	}
+}
+
+func (m *Manager) stopKWinBlackScreen() {
+	logger.Debug("stopKWinBlackScreen")
+	inters := m.service.Conn().Object("org.kde.KWin", "/BlackScreen")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := inters.CallWithContext(ctx, "org.kde.kwin.BlackScreen.setActive", 0, false).Err; err != nil {
+		logger.Warning("failed to stop KWin black screen, err : ", err)
+	}
 }
 
 func (m *Manager) handlePrimaryRectChanged(pmi primaryMonitorInfo) {
