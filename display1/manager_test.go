@@ -14,6 +14,28 @@ import (
 	"github.com/stretchr/testify/suite"
 )
 
+func TestParseKWinBlackScreenDelay(t *testing.T) {
+	delay, ok := parseKWinBlackScreenDelay(int64(1500))
+	assert.True(t, ok)
+	assert.Equal(t, int64(1500), delay)
+
+	delay, ok = parseKWinBlackScreenDelay(float64(2000))
+	assert.True(t, ok)
+	assert.Equal(t, int64(2000), delay)
+
+	_, ok = parseKWinBlackScreenDelay(int64(-1))
+	assert.False(t, ok)
+
+	_, ok = parseKWinBlackScreenDelay(int64(60001))
+	assert.False(t, ok)
+
+	_, ok = parseKWinBlackScreenDelay(float64(1.5))
+	assert.False(t, ok)
+
+	_, ok = parseKWinBlackScreenDelay("1500")
+	assert.False(t, ok)
+}
+
 type UnitTestSuite struct {
 	suite.Suite
 	m *Manager
