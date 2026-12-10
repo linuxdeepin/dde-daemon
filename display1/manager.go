@@ -925,8 +925,8 @@ func (m *Manager) initBuiltinMonitor() {
 		name := strings.ToLower(monitor.Name)
 		if strings.HasPrefix(name, "vga") {
 			// 忽略 vga 开头的
-		} else if strings.HasPrefix(name, "edp") {
-			// 如果是 edp 开头，直接成为 builtinMonitor
+		} else if m.isBuiltinMonitor(monitor.Name) {
+			// 内置屏（优先按 ConnectorType 判定，回退名字），直接成为 builtinMonitor
 			rest = []*Monitor{monitor}
 			break
 		} else {
