@@ -268,8 +268,8 @@ type Manager struct {
 	isVM bool
 
 	// 自动亮度相关属性
-	AutoBrightnessEnabled   bool  `prop:"access:rw"`
-	AutoBrightnessSupported bool  `prop:"access:r"`
+	AutoBrightnessEnabled   bool `prop:"access:rw"`
+	AutoBrightnessSupported bool `prop:"access:r"`
 
 	// 自动亮度管理器
 	autoBrightnessManager *AutoBrightnessManager
@@ -833,7 +833,7 @@ func (m *Manager) handleSysConfigUpdated(newSysConfig *SysRootConfig) {
 			logger.Debug("monitor configs changed")
 			doApply = true
 			go func() {
-				err := m.applySysMonitorConfigs(newCfg.DisplayMode, monitorsId, monitorMap, newMonitorCfgs, nil)
+				err := m.applySysMonitorConfigs(newCfg.DisplayMode, true, monitorsId, monitorMap, newMonitorCfgs, nil)
 				if err != nil {
 					logger.Warning(err)
 					return
@@ -1037,7 +1037,7 @@ func (m *Manager) applyDisplayConfig(mode byte, monitorsId monitorsId, monitorMa
 		}
 
 		// 应用配置
-		err = m.applySysMonitorConfigs(DisplayModeInvalid, monitorsId, monitorMap, monitorConfigs, options)
+		err = m.applySysMonitorConfigs(DisplayModeInvalid, false, monitorsId, monitorMap, monitorConfigs, options)
 		if err != nil {
 			logger.Warning("failed to apply configs:", err)
 			return err
@@ -1743,7 +1743,7 @@ func (m *Manager) applyModeMirror(monitorsId monitorsId, monitorMap map[uint32]*
 		return
 	}
 
-	err = m.applySysMonitorConfigs(DisplayModeMirror, monitorsId, monitorMap, configs, options)
+	err = m.applySysMonitorConfigs(DisplayModeMirror, true, monitorsId, monitorMap, configs, options)
 	if err != nil {
 		return
 	}
@@ -2013,7 +2013,7 @@ func (m *Manager) applyModeExtend(monitorsId monitorsId, monitorMap map[uint32]*
 		}
 	}
 
-	err = m.applySysMonitorConfigs(DisplayModeExtend, monitorsId, monitorMap, configs, options)
+	err = m.applySysMonitorConfigs(DisplayModeExtend, true, monitorsId, monitorMap, configs, options)
 	if err != nil {
 		return
 	}
@@ -2100,7 +2100,7 @@ func (m *Manager) applyModeOnlyOne(monitorsId monitorsId, monitorMap map[uint32]
 		}
 	}
 
-	err = m.applySysMonitorConfigs(DisplayModeOnlyOne, monitorsId, monitorMap, configs, options)
+	err = m.applySysMonitorConfigs(DisplayModeOnlyOne, true, monitorsId, monitorMap, configs, options)
 	if err != nil {
 		return
 	}
@@ -2390,7 +2390,7 @@ func (m *Manager) applyChanges() error {
 		config.modify(monitor.changes)
 	}
 
-	err := m.applySysMonitorConfigs(DisplayModeInvalid, monitorsId, monitorMap, configs, nil)
+	err := m.applySysMonitorConfigs(m.DisplayMode, false, monitorsId, monitorMap, configs, nil)
 	if err != nil {
 		logger.Warning("[applyChanges] apply sys monitor configs failed:", err)
 		m.futureConfig.clear()
@@ -2450,52 +2450,97 @@ func (m *Manager) cloneMonitorMapNoLock() map[uint32]*Monitor {
 // configureMonitorsFromConfigs 把屏幕配置写入 monitorMap 中的显示器，返回主屏
 // ID 和使能的显示器列表。重复 UUID 且无法唯一匹配时保留显示器当前状态，
 // 避免把同一条配置的坐标套到多台显示器上，也避免禁用物理插着的显示器。
-func (m *Manager) configureMonitorsFromConfigs(monitorMap map[uint32]*Monitor, configs SysMonitorConfigs) (primaryMonitorID uint32, enabledMonitors []*Monitor) {
+//
+// mode 用于区分“配置缺失”和“OnlyOne 模式下本就该关闭”两种情况：
+// 除 OnlyOne 外，配置里找不到的物理已连接显示器一律保持启用（见下方注释），
+// 否则会把全部输出关掉造成黑屏。
+func (m *Manager) configureMonitorsFromConfigs(mode byte, monitorMap map[uint32]*Monitor, configs SysMonitorConfigs) (primaryMonitorID uint32, enabledMonitors []*Monitor) {
 	for _, monitor := range monitorMap {
+		monitor.PropsMu.RLock()
+		physicallyConnected := monitor.realConnected && !monitor.lidClosed
+		monitor.PropsMu.RUnlock()
+
 		monitorCfg := configs.getByUuidAndNameWithMonitor(monitor.uuid, monitor.Name, monitor)
 		if monitorCfg == nil {
-			if configs.countByUuid(monitor.uuid) > 1 {
+			ambiguous := configs.countByUuid(monitor.uuid) > 1
+			if ambiguous {
 				// 旧配置对同一 UUID 有多条，且 Name/几何都无法唯一确定。
-				// 不能把第一条配置的坐标套到多台显示器上，也不能因此禁用
-				// 物理插着的显示器：保留当前启用状态和坐标/模式，仅记录警告。
+				// 不能把第一条配置的坐标套到多台显示器上；但也不能因此
+				// 绕过 OnlyOne 和物理连接检查，否则会出现已连接显示器被
+				// 关闭、未连接或未选中的显示器反而保持启用。
 				logger.Warningf("ambiguous duplicate uuid config for monitor %s (%s), keep current state", monitor.Name, monitor.uuid)
-				if monitor.Enabled {
-					enabledMonitors = append(enabledMonitors, monitor)
-				}
+			}
+			if mode == DisplayModeOnlyOne {
+				// OnlyOne 模式下未被选中的显示器本来就要关闭，属于用户明确意图。
+				logger.Debug("disable unselected monitor in only-one mode", monitor)
+				monitor.Enabled = false
 				continue
 			}
+			// 只有物理已连接（且未合盖）的显示器才需要保护：未连接的输出必须
+			// 保持关闭，否则 apply 会去给它们找 CRTC 而失败（failed to find free crtc）。
+			if !physicallyConnected {
+				logger.Debug("disable disconnected monitor", monitor)
+				monitor.Enabled = false
+				continue
+			}
+			if ambiguous {
+				// 配置无法唯一匹配：保留当前坐标与模式，但不能沿用可能已经
+				// 过期的启用状态，物理已连接的显示器必须保持点亮。
+				if monitor.CurrentMode.isZero() {
+					monitor.setModeNoEmitChanged(monitor.BestMode)
+				}
+				monitor.Enabled = true
+				enabledMonitors = append(enabledMonitors, monitor)
+				continue
+			}
+			// 配置里没有这台显示器：可能是配置损坏、key 与内层 UUID 不同步、
+			// EDID 暂时读不到导致 UUID 漂移等。绝不能因此关掉物理已连接的显示器，
+			// 否则所有输出都会被 disable，表现为黑屏且远程抓屏也是黑的。
+			// 保留它当前的坐标与模式（缺失模式时退回 BestMode），让它继续参与 apply。
+			logger.Warningf("no config for connected monitor %s (%s), keep it enabled", monitor.Name, monitor.uuid)
+			if monitor.CurrentMode.isZero() {
+				monitor.setModeNoEmitChanged(monitor.BestMode)
+			}
+			monitor.Enabled = true
+			enabledMonitors = append(enabledMonitors, monitor)
+			continue
+		}
+
+		if monitorCfg.Enabled {
+			if !physicallyConnected {
+				// 配置里可能残留着已断开显示器的 Enabled=true；此时不能
+				// 启用它，否则 apply 找不到可用 CRTC，整次应用失败。
+				logger.Debugf("disable physically disconnected monitor %s (%s) even if config is enabled", monitor.Name, monitor.uuid)
+				monitor.Enabled = false
+				continue
+			}
+			logger.Debug("enable monitor", monitor)
+			if monitorCfg.Primary {
+				primaryMonitorID = monitor.ID
+			}
+			enabledMonitors = append(enabledMonitors, monitor)
+			//所有可设置的值都设置为配置文件中的值
+			monitor.X = monitorCfg.X
+			monitor.Y = monitorCfg.Y
+			monitor.Rotation = monitorCfg.Rotation
+			monitor.Reflect = monitorCfg.Reflect
+
+			// monitorCfg 中的宽和高是经过 rotation 调整的
+			width := monitorCfg.Width
+			height := monitorCfg.Height
+			swapWidthHeightWithRotation(monitorCfg.Rotation, &width, &height)
+			mode := monitor.selectMode(width, height, monitorCfg.RefreshRate)
+			monitor.setModeNoEmitChanged(mode)
+			monitor.Enabled = true
+		} else {
 			logger.Debug("disable monitor", monitor)
 			monitor.Enabled = false
-		} else {
-			if monitorCfg.Enabled {
-				logger.Debug("enable monitor", monitor)
-				if monitorCfg.Primary {
-					primaryMonitorID = monitor.ID
-				}
-				enabledMonitors = append(enabledMonitors, monitor)
-				//所有可设置的值都设置为配置文件中的值
-				monitor.X = monitorCfg.X
-				monitor.Y = monitorCfg.Y
-				monitor.Rotation = monitorCfg.Rotation
-				monitor.Reflect = monitorCfg.Reflect
-
-				// monitorCfg 中的宽和高是经过 rotation 调整的
-				width := monitorCfg.Width
-				height := monitorCfg.Height
-				swapWidthHeightWithRotation(monitorCfg.Rotation, &width, &height)
-				mode := monitor.selectMode(width, height, monitorCfg.RefreshRate)
-				monitor.setModeNoEmitChanged(mode)
-				monitor.Enabled = true
-			} else {
-				logger.Debug("disable monitor", monitor)
-				monitor.Enabled = false
-			}
 		}
 	}
 	return
 }
 
-func (m *Manager) applySysMonitorConfigs(mode byte, monitorsId monitorsId, monitorMap map[uint32]*Monitor, configs SysMonitorConfigs, options applyOptions) error {
+func (m *Manager) applySysMonitorConfigs(mode byte, notifyDisplayMode bool, monitorsId monitorsId, monitorMap map[uint32]*Monitor, configs SysMonitorConfigs, options applyOptions) error {
 	if logger.GetLogLevel() == log.LevelDebug {
 		logger.Debugf("applySysMonitorConfigs configs: %s, options: %v", spew.Sdump(configs), options)
 	}
@@ -2511,7 +2556,7 @@ func (m *Manager) applySysMonitorConfigs(mode byte, monitorsId monitorsId, monit
 		return errors.New("invalid configs: no enabled monitor")
 	}
 
-	primaryMonitorID, enabledMonitors := m.configureMonitorsFromConfigs(monitorMap, configs)
+	primaryMonitorID, enabledMonitors := m.configureMonitorsFromConfigs(mode, monitorMap, configs)
 
 	if primaryMonitorID == 0 {
 		primaryMonitor := m.getDefaultPrimaryMonitor(enabledMonitors)
@@ -2519,6 +2564,9 @@ func (m *Manager) applySysMonitorConfigs(mode byte, monitorsId monitorsId, monit
 			primaryMonitorID = primaryMonitor.ID
 		} else {
 			logger.Warningf("failed to get default primary monitor, enabledMonitors: %v", enabledMonitors)
+			// 一个可用输出都没有时不能再动 X：继续 apply 会把所有输出 disable，
+			// 表现为黑屏且远程抓屏也是黑的。直接放弃本次应用，保持现状。
+			return errors.New("no enabled monitor after applying configs")
 		}
 	}
 
@@ -2535,7 +2583,7 @@ func (m *Manager) applySysMonitorConfigs(mode byte, monitorsId monitorsId, monit
 	}
 
 	// NOTE: DisplayMode 属性改变信号应该在设置各个 Monitor 的属性之后，否则会引发前端 dcc 的 bug。
-	if mode != DisplayModeInvalid {
+	if notifyDisplayMode && mode != DisplayModeInvalid {
 		m.setPropDisplayMode(mode)
 	}
 

@@ -191,6 +191,12 @@ func (cfg *UserConfig) updateUuid(monitors Monitors) (changed bool) {
 			screenCfgChanged := false
 			screenCfg, screenCfgChanged = screenCfg.updateUuid(monitors)
 			if newMonitorsId.v1 != monitorsId || screenCfgChanged {
+				// 与 SysConfig 相同：key 与内层（OnlyOne 的 uuid key）必须一致，
+				// 否则会留下“新 key + 旧内层 uuid”的坏配置。
+				if !userScreenCfgUuidsResolvable(screenCfg, partMonitors) {
+					logger.Warningf("skip uuid update for user screen config %q: only-one uuid does not match current monitors", monitorsId)
+					continue
+				}
 				if screensAdditional == nil {
 					screensAdditional = make(map[string]UserScreenConfig)
 				}
@@ -276,6 +282,14 @@ func (cfg *SysConfig) updateUuid(monitors Monitors) (changed bool) {
 			screenCfgChanged := false
 			screenCfg, screenCfgChanged = screenCfg.updateUuid(monitors)
 			if newMonitorsId.v1 != monitorsId || screenCfgChanged {
+				// key 与内层 UUID 必须保持一致：只改 key 不改内层（内层 UUID
+				// 形如 xxx|v1 时 updateUuid 会判定为“已是当前版本”而跳过），
+				// 会得到“key 是新 UUID、内层还是旧 UUID”的坏配置，apply 时
+				// 匹配不到任何显示器。这里校验不通过就整体放弃本次改写。
+				if !screenCfgUuidsResolvable(screenCfg, partMonitors) {
+					logger.Warningf("skip uuid update for screen config %q: monitor configs do not match current monitors", monitorsId)
+					continue
+				}
 				if screensAdditional == nil {
 					screensAdditional = make(map[string]*SysScreenConfig)
 				}
@@ -394,6 +408,95 @@ type SysScreenConfig struct {
 	OnlyOneUuid string                           `json:",omitempty"`
 }
 
+// monitorConfigsResolvable 判断一组显示器配置里的 UUID 是否都能在 monitors 中找到。
+func monitorConfigsResolvable(cfgs SysMonitorConfigs, monitors Monitors) bool {
+	for _, mc := range cfgs {
+		if mc == nil {
+			// 空条目无法 apply，按不可解析处理，避免写坏配置后在
+			// getByUuidAndNameWithMonitor 里解引用 nil。
+			return false
+		}
+		if monitors.GetByUuid(mc.UUID) == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// screenCfgUuidsResolvable 判断一条屏幕配置里所有显示器配置的 UUID 是否都能在
+// monitors 中找到。key 被改写成当前 UUID 之后，内层配置如果仍停留在旧 UUID，
+// apply 时就匹配不到任何显示器；这类配置必须放弃改写，避免写出坏配置。
+//
+// OnlyOne 还需要校验选择器本身：OnlyOneUuid 和 OnlyOneMap 的 key 都必须能
+// 对应到当前显示器，并且 map key 要与其内层显示器配置的 UUID 一致，否则
+// applyModeOnlyOne 会找不到保存的选择，或者把选择套到另一台显示器上。
+func screenCfgUuidsResolvable(screenCfg *SysScreenConfig, monitors Monitors) bool {
+	if screenCfg == nil {
+		return true
+	}
+	for _, cfg := range []*SysMonitorModeConfig{screenCfg.Mirror, screenCfg.Extend, screenCfg.Single} {
+		if cfg == nil {
+			continue
+		}
+		if !monitorConfigsResolvable(cfg.Monitors, monitors) {
+			return false
+		}
+	}
+	for uuid, cfg := range screenCfg.OnlyOneMap {
+		monitor := monitors.GetByUuid(uuid)
+		if uuid == "" || monitor == nil || monitor.uuid != uuid {
+			return false
+		}
+		if cfg == nil || len(cfg.Monitors) == 0 {
+			return false
+		}
+		matched := false
+		for _, mc := range cfg.Monitors {
+			if mc == nil {
+				return false
+			}
+			inner := monitors.GetByUuid(mc.UUID)
+			if inner == nil || inner.uuid != mc.UUID {
+				return false
+			}
+			if mc.UUID == uuid {
+				matched = true
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if screenCfg.OnlyOneUuid != "" {
+		monitor := monitors.GetByUuid(screenCfg.OnlyOneUuid)
+		if monitor == nil || monitor.uuid != screenCfg.OnlyOneUuid {
+			return false
+		}
+		if _, ok := screenCfg.OnlyOneMap[screenCfg.OnlyOneUuid]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// userScreenCfgUuidsResolvable 判断用户配置里 OnlyOne 的 uuid key 是否都能在
+// monitors 中找到。
+func userScreenCfgUuidsResolvable(usc UserScreenConfig, monitors Monitors) bool {
+	for key := range usc {
+		if !strings.HasPrefix(key, KeyModeOnlyOnePrefix) {
+			continue
+		}
+		uuid := strings.TrimPrefix(key, KeyModeOnlyOnePrefix)
+		if uuid == "" {
+			return false
+		}
+		if monitors.GetByUuid(uuid) == nil {
+			return false
+		}
+	}
+	return true
+}
+
 func isCurrentVersionUuid(uuid string) bool {
 	return strings.HasSuffix(uuid, "|v1")
 }
@@ -440,6 +543,9 @@ func (c *SysScreenConfig) updateUuid(monitors Monitors) (result *SysScreenConfig
 }
 
 func updateUuid(uuid string, monitors Monitors) (newUuid string, change bool) {
+	if uuid == "" {
+		return "", false
+	}
 	if isCurrentVersionUuid(uuid) {
 		return uuid, false
 	}
@@ -604,6 +710,18 @@ func (c *SysScreenConfig) migrateDuplicateUuid(migration *duplicateUuidMigration
 	}
 
 	result := c.clone()
+	// Mirror/Extend 是“这套显示器”的完整布局，条目数必须覆盖
+	// migration.monitors；否则迁移出的新 key 会漏掉显示器，apply 时漏掉的
+	// 那台会被 disable（黑屏）。数量不齐时整体放弃迁移，保留旧 key。
+	// Single 是单显示器布局（只保存一台），不能要求它覆盖完整拓扑，否则
+	// 一条 Single 配置就会阻止整条屏幕配置的迁移。
+	for _, config := range []*SysMonitorModeConfig{result.Mirror, result.Extend} {
+		if config != nil && len(config.Monitors) != len(migration.monitors) {
+			logger.Warningf("skip duplicate uuid migration: config has %d monitor configs, want %d",
+				len(config.Monitors), len(migration.monitors))
+			return nil, false
+		}
+	}
 	for _, config := range []*SysMonitorModeConfig{result.Mirror, result.Extend, result.Single} {
 		if !migration.remapMonitorUuids(config, byName) {
 			return nil, false
@@ -646,6 +764,14 @@ func (c *SysScreenConfig) migrateDuplicateUuid(migration *duplicateUuidMigration
 			return nil, false
 		}
 		result.OnlyOneUuid = newUuid
+	}
+	if result.Single != nil && len(result.Single.Monitors) != 1 {
+		logger.Warningf("skip duplicate uuid migration: Single has %d monitor configs, want 1", len(result.Single.Monitors))
+		return nil, false
+	}
+	if !screenCfgUuidsResolvable(result, migration.monitors) {
+		logger.Warningf("skip duplicate uuid migration: migrated config still has stale inner uuids")
+		return nil, false
 	}
 	return result, true
 }
@@ -808,6 +934,12 @@ func (cfg *SysConfig) migrateDuplicateUuidScreens(monitors Monitors) (changed bo
 			logger.Debugf("duplicate uuid screen config %q already exists, keep legacy key %q for retry", newKey, item.oldKey)
 			continue
 		}
+		if !screenCfgUuidsResolvable(item.screenCfg, item.migration.monitors) {
+			// 迁移结果里仍有无法解析的 OnlyOne/内层 UUID 时，不能写入新 key，
+			// 否则会得到“新 key + 旧内层 UUID”的坏配置。
+			logger.Warningf("skip duplicate uuid migration for key %q: migrated config still has stale inner uuids", item.oldKey)
+			continue
+		}
 		cfg.Screens[newKey] = item.screenCfg
 		deletedKeys[item.oldKey] = struct{}{}
 		logger.Infof("migrate duplicate uuid screen config to %q", newKey)
@@ -866,7 +998,9 @@ func (cfg *UserConfig) migrateDuplicateUuidScreens(monitors Monitors, preferred 
 					continue
 				}
 				for _, monitor := range group {
-					result[KeyModeOnlyOnePrefix+monitor.uuid] = modeCfg
+					// 每个 key 使用独立副本，避免多台显示器共享同一个配置指针、
+					// 后续修改一台的色温/模式时连带改到其他显示器。
+					result[KeyModeOnlyOnePrefix+monitor.uuid] = modeCfg.clone()
 				}
 				continue
 			}
@@ -899,6 +1033,13 @@ func (c *SysMonitorModeConfig) updateUuid(monitors Monitors) (*SysMonitorModeCon
 		return nil, false
 	}
 	monitorConfigs := c.Monitors
+	for _, monitorCfg := range monitorConfigs {
+		if monitorCfg == nil {
+			// 空条目无法 remap，保持原配置，交给 screenCfgUuidsResolvable
+			// 拒绝 key 改写，避免后续解引用 nil。
+			return &SysMonitorModeConfig{Monitors: monitorConfigs}, false
+		}
+	}
 	hasChanged := false
 	outMonitorCfgs := make(SysMonitorConfigs, 0, len(monitorConfigs))
 	for _, monitorCfg := range monitorConfigs {
@@ -969,7 +1110,9 @@ type SysMonitorModeConfig struct {
 
 func (c *SysMonitorModeConfig) fix() {
 	for _, monitor := range c.Monitors {
-		monitor.fix()
+		if monitor != nil {
+			monitor.fix()
+		}
 	}
 }
 
@@ -1051,6 +1194,10 @@ func (cfgs SysMonitorConfigs) clone() SysMonitorConfigs {
 	}
 	result := make(SysMonitorConfigs, len(cfgs))
 	for i, config := range cfgs {
+		if config == nil {
+			result[i] = nil
+			continue
+		}
 		configCp := *config
 		result[i] = &configCp
 	}
@@ -1151,7 +1298,7 @@ func (s *SysScreenConfig) setMonitorConfigsOnlyOne(uuid string, configs SysMonit
 
 func (cfgs SysMonitorConfigs) getByUuid(uuid string) *SysMonitorConfig {
 	for _, mc := range cfgs {
-		if uuid == mc.UUID {
+		if mc != nil && uuid == mc.UUID {
 			return mc
 		}
 	}
@@ -1166,7 +1313,7 @@ func (cfgs SysMonitorConfigs) getByUuid(uuid string) *SysMonitorConfig {
 func (cfgs SysMonitorConfigs) getByUuidAndNameWithMonitor(uuid, name string, monitor *Monitor) *SysMonitorConfig {
 	if name != "" {
 		for _, mc := range cfgs {
-			if uuid == mc.UUID && name == mc.Name {
+			if mc != nil && uuid == mc.UUID && name == mc.Name {
 				return mc
 			}
 		}
@@ -1174,7 +1321,7 @@ func (cfgs SysMonitorConfigs) getByUuidAndNameWithMonitor(uuid, name string, mon
 
 	var matches SysMonitorConfigs
 	for _, mc := range cfgs {
-		if uuid == mc.UUID {
+		if mc != nil && uuid == mc.UUID {
 			matches = append(matches, mc)
 		}
 	}
@@ -1212,7 +1359,7 @@ func (cfgs SysMonitorConfigs) getByUuidAndNameWithMonitor(uuid, name string, mon
 func (cfgs SysMonitorConfigs) countByUuid(uuid string) int {
 	count := 0
 	for _, mc := range cfgs {
-		if mc.UUID == uuid {
+		if mc != nil && mc.UUID == uuid {
 			count++
 		}
 	}
@@ -1223,19 +1370,27 @@ func (cfgs SysMonitorConfigs) setPrimaryByUuidAndName(uuid, name string) {
 	if name != "" {
 		matched := false
 		for _, mc := range cfgs {
-			if mc.UUID == uuid && mc.Name == name {
+			if mc != nil && mc.UUID == uuid && mc.Name == name {
 				matched = true
 				break
 			}
 		}
 		if !matched {
 			// 与 getByUuidAndNameWithMonitor 的兼容兜底一致：Name 过期时按 UUID
-			// 设置，不能把所有配置的 Primary 都清掉。
+			// 设置，不能把所有配置的 Primary 都清掉。但重复 UUID 时按 UUID 会
+			// 把同一条 UUID 的多条配置全部设成 Primary，必须放弃修改。
+			if cfgs.countByUuid(uuid) > 1 {
+				logger.Warningf("duplicate uuid %q with stale name %q, keep primary unchanged", uuid, name)
+				return
+			}
 			name = ""
 		}
 	}
 
 	for _, mc := range cfgs {
+		if mc == nil {
+			continue
+		}
 		mc.Primary = mc.UUID == uuid && (name == "" || mc.Name == name)
 	}
 }
@@ -1250,6 +1405,9 @@ func (cfgs SysMonitorConfigs) setPrimaryConfig(target *SysMonitorConfig) {
 	}
 
 	for _, mc := range cfgs {
+		if mc == nil {
+			continue
+		}
 		mc.Primary = mc == target
 	}
 }
