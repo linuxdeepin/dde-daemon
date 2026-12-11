@@ -658,6 +658,29 @@ func TestSetPrimaryByUuidAndNameFallsBackToUuid(t *testing.T) {
 	}
 }
 
+// 重复 UUID + Name 过期时，setPrimaryByUuidAndName 不能退化成按 UUID 匹配，
+// 否则同一 UUID 的多条配置会全部变成 Primary。
+func TestSetPrimaryByUuidAndNameDuplicateUuidStaleNameKeepsSinglePrimary(t *testing.T) {
+	const uuid = "@DP-1|hash|v1"
+	cfgs := SysMonitorConfigs{
+		{UUID: uuid, Name: "DP-0"},
+		{UUID: uuid, Name: "DP-2", Primary: true},
+	}
+	cfgs.setPrimaryByUuidAndName(uuid, "stale-name")
+	primaryCount := 0
+	for _, cfg := range cfgs {
+		if cfg.Primary {
+			primaryCount++
+		}
+	}
+	if primaryCount != 1 {
+		t.Fatalf("primary count = %d, want 1: %+v", primaryCount, cfgs)
+	}
+	if !cfgs[1].Primary {
+		t.Fatalf("existing primary was cleared: %+v", cfgs)
+	}
+}
+
 // B1：重复 UUID 且 Name 完全不匹配时，不能无脑取第一条配置。
 func TestGetByUuidAndNameWithMonitorDuplicateUuidAmbiguousReturnsNil(t *testing.T) {
 	const uuid = "@DP-1|hash|v1"
@@ -687,13 +710,13 @@ func TestGetByUuidAndNameWithMonitorDuplicateUuidAmbiguousReturnsNil(t *testing.
 	}
 }
 
-// B1：旧重复 UUID 配置无法唯一匹配时，applySysMonitorConfigs 不得禁用显示器，
-// 也不能把同一条配置的坐标写到多台显示器上。
+// B1：旧重复 UUID 配置无法唯一匹配时，applySysMonitorConfigs 不得禁用物理已连接
+// 的显示器，也不能把同一条配置的坐标写到多台显示器上。
 func TestConfigureMonitorsKeepsAmbiguousDuplicateUuidMonitors(t *testing.T) {
 	const uuid = "@DP-1|hash|v1"
 	monitorMap := map[uint32]*Monitor{
-		1: {ID: 1, Name: "DP-0", uuid: uuid, Enabled: true, X: 100, Y: 0, Width: 1920, Height: 1080},
-		2: {ID: 2, Name: "DP-2", uuid: uuid, Enabled: true, X: 2020, Y: 0, Width: 1920, Height: 1080},
+		1: {ID: 1, Name: "DP-0", uuid: uuid, Enabled: true, realConnected: true, X: 100, Y: 0, Width: 1920, Height: 1080},
+		2: {ID: 2, Name: "DP-2", uuid: uuid, Enabled: true, realConnected: true, X: 2020, Y: 0, Width: 1920, Height: 1080},
 	}
 	configs := SysMonitorConfigs{
 		{UUID: uuid, Name: "DP-8", Enabled: true, X: 0, Y: 0, Width: 1920, Height: 1080},
@@ -701,7 +724,7 @@ func TestConfigureMonitorsKeepsAmbiguousDuplicateUuidMonitors(t *testing.T) {
 	}
 
 	m := &Manager{}
-	_, enabled := m.configureMonitorsFromConfigs(monitorMap, configs)
+	_, enabled := m.configureMonitorsFromConfigs(DisplayModeExtend, monitorMap, configs)
 	if len(enabled) != 2 {
 		t.Fatalf("enabled monitors = %d, want both retained", len(enabled))
 	}
@@ -717,17 +740,65 @@ func TestConfigureMonitorsKeepsAmbiguousDuplicateUuidMonitors(t *testing.T) {
 	}
 }
 
+// 重复 UUID 且无法唯一匹配时，物理连接检查同样要先于 continue 生效：
+// 未连接的显示器必须关闭，已连接但当前是关闭状态的显示器必须重新启用。
+func TestConfigureMonitorsAmbiguousDuplicateUuidAppliesConnectionState(t *testing.T) {
+	const uuid = "@DP-1|hash|v1"
+	monitorMap := map[uint32]*Monitor{
+		1: {ID: 1, Name: "DP-0", uuid: uuid, Enabled: false, realConnected: true, X: 100, Y: 0, Width: 1920, Height: 1080},
+		2: {ID: 2, Name: "DP-2", uuid: uuid, Enabled: true, realConnected: false, X: 2020, Y: 0, Width: 1920, Height: 1080},
+	}
+	configs := SysMonitorConfigs{
+		{UUID: uuid, Name: "DP-8", Enabled: true, X: 0, Y: 0, Width: 1920, Height: 1080},
+		{UUID: uuid, Name: "DP-9", Enabled: true, X: 1920, Y: 0, Width: 1920, Height: 1080},
+	}
+
+	m := &Manager{}
+	_, enabled := m.configureMonitorsFromConfigs(DisplayModeExtend, monitorMap, configs)
+	if len(enabled) != 1 || enabled[0] != monitorMap[1] {
+		t.Fatalf("enabled monitors = %+v, want only the connected DP-0", enabled)
+	}
+	if !monitorMap[1].Enabled {
+		t.Fatal("connected monitor stayed disabled on ambiguous config")
+	}
+	if monitorMap[2].Enabled {
+		t.Fatal("disconnected monitor stayed enabled on ambiguous config")
+	}
+}
+
+// OnlyOne 模式下 ambiguous 配置也不能让未选中的显示器保持启用。
+func TestConfigureMonitorsOnlyOneAmbiguousDuplicateUuidDisablesAll(t *testing.T) {
+	const uuid = "@DP-1|hash|v1"
+	monitorMap := map[uint32]*Monitor{
+		1: {ID: 1, Name: "DP-0", uuid: uuid, Enabled: true, realConnected: true, X: 100, Y: 0},
+		2: {ID: 2, Name: "DP-2", uuid: uuid, Enabled: true, realConnected: true, X: 2020, Y: 0},
+	}
+	configs := SysMonitorConfigs{
+		{UUID: uuid, Name: "DP-8", Enabled: true, X: 0, Y: 0},
+		{UUID: uuid, Name: "DP-9", Enabled: true, X: 1920, Y: 0},
+	}
+
+	m := &Manager{}
+	_, enabled := m.configureMonitorsFromConfigs(DisplayModeOnlyOne, monitorMap, configs)
+	if len(enabled) != 0 {
+		t.Fatalf("enabled monitors = %+v, want none in only-one mode", enabled)
+	}
+	if monitorMap[1].Enabled || monitorMap[2].Enabled {
+		t.Fatalf("ambiguous only-one config left monitors enabled: %+v", monitorMap)
+	}
+}
+
 // B1 兼容性：UUID 唯一时 Name 不匹配仍回退到该 UUID 的唯一配置并正常应用。
 func TestConfigureMonitorsUniqueUuidFallbackStillApplies(t *testing.T) {
 	monitorMap := map[uint32]*Monitor{
-		1: {ID: 1, Name: "DP-0", uuid: "unique-uuid", Enabled: true, X: 50, Y: 0},
+		1: {ID: 1, Name: "DP-0", uuid: "unique-uuid", Enabled: true, realConnected: true, X: 50, Y: 0},
 	}
 	configs := SysMonitorConfigs{
 		{UUID: "unique-uuid", Name: "stale-name", Enabled: true, X: 1920, Y: 0},
 	}
 
 	m := &Manager{}
-	_, enabled := m.configureMonitorsFromConfigs(monitorMap, configs)
+	_, enabled := m.configureMonitorsFromConfigs(DisplayModeExtend, monitorMap, configs)
 	if len(enabled) != 1 {
 		t.Fatalf("enabled monitors = %d, want 1", len(enabled))
 	}
