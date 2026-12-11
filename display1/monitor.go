@@ -540,6 +540,9 @@ func (monitors Monitors) GetById(id uint32) *Monitor {
 }
 
 func (monitors Monitors) GetByUuid(uuid string) *Monitor {
+	if uuid == "" {
+		return nil
+	}
 	for _, monitor := range monitors {
 		if monitor.getUuids().Contains(uuid) {
 			return monitor
