@@ -38,7 +38,9 @@ func (m *Manager) initLidSwitch() {
 		m.handleLidSwitch(sysPower, func(closed bool) {
 			if m.builtinMonitor != nil {
 				logger.Infof("init lid closed: %v", closed)
+				m.builtinMonitor.PropsMu.Lock()
 				m.builtinMonitor.lidClosed = closed
+				m.builtinMonitor.PropsMu.Unlock()
 			}
 		})
 		sysPower.ConnectLidClosed(func() {
@@ -121,10 +123,15 @@ func (m *Manager) setLidClosed(closed bool) error {
 		return nil
 	}
 	logger.Infof("handle monitor:%v lid closed: %v", builtMonitor.Name, closed)
+	builtMonitor.PropsMu.Lock()
 	if builtMonitor.lidClosed == closed {
+		builtMonitor.PropsMu.Unlock()
 		return nil
 	}
 	builtMonitor.lidClosed = closed
+	builtMonitor.PropsMu.Unlock()
+	// 不能在持有 PropsMu 时调用 updateMonitorsId：它会 clone monitorMap，
+	// 再次读取 lidClosed，造成同锁重入死锁。
 	m.updateMonitorsId(nil)
 	return nil
 }

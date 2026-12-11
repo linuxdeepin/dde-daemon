@@ -254,9 +254,17 @@ func TestMigrateDuplicateUuidUserConfig(t *testing.T) {
 		t.Fatalf("Extend color temp config lost: %+v", screenCfg[KeyModeExtend])
 	}
 	// 重复 UUID 无法区分 OnlyOne 的用户设置，复制到该 EDID 组的每台显示器。
+	// 每台必须拿到独立副本，后续修改一台的色温不能连带改到另一台。
+	var onlyOneCfg *UserMonitorModeConfig
 	for _, mon := range monitors {
-		if got := screenCfg[KeyModeOnlyOnePrefix+mon.uuid]; got == nil || got.ColorTemperatureMode != 2 {
+		got := screenCfg[KeyModeOnlyOnePrefix+mon.uuid]
+		if got == nil || got.ColorTemperatureMode != 2 {
 			t.Fatalf("OnlyOne config for %s lost: %+v", mon.Name, got)
+		}
+		if onlyOneCfg == nil {
+			onlyOneCfg = got
+		} else if got == onlyOneCfg {
+			t.Fatal("OnlyOne user config is shared between monitors")
 		}
 	}
 }
@@ -550,6 +558,41 @@ func TestMigrateDuplicateUuidScreensRejectsUnmappableOnlyOneEntry(t *testing.T) 
 	}
 	if cfg.Screens[oldKey] == nil {
 		t.Fatal("original config was removed after a rejected migration")
+	}
+}
+
+// 未被 OnlyOneUuid 选中的旧 OnlyOneMap 条目无法映射时，迁移结果仍会带着
+// 旧内层 UUID/旧 map key；这种配置不能写入新 screen key。
+func TestMigrateDuplicateUuidScreensRejectsStaleNonSelectedOnlyOneEntry(t *testing.T) {
+	oldUuid, monitors := newDuplicateUuidTestConfig()
+	oldKey := oldUuid + monitorsIdDelimiter + oldUuid
+	const missingUuid = "@DP-9|missing|v1"
+	cfg := &SysConfig{Screens: map[string]*SysScreenConfig{
+		oldKey: {
+			Extend: &SysMonitorModeConfig{Monitors: SysMonitorConfigs{
+				{UUID: oldUuid, Name: "DP-0", Enabled: true, X: 0, Y: 0, Width: 3840, Height: 2160},
+				{UUID: oldUuid, Name: "DP-2", Enabled: true, X: 3840, Y: 0, Width: 3840, Height: 2160},
+			}},
+			OnlyOneMap: map[string]*SysMonitorModeConfig{
+				oldUuid: {Monitors: SysMonitorConfigs{
+					{UUID: oldUuid, Name: "DP-2", Primary: true},
+				}},
+				missingUuid: {Monitors: SysMonitorConfigs{
+					{UUID: missingUuid, Name: "DP-9"},
+				}},
+			},
+			OnlyOneUuid: oldUuid,
+		},
+	}}
+
+	if changed, _ := cfg.migrateDuplicateUuidScreens(monitors); changed {
+		t.Fatal("screen with a stale non-selected OnlyOne entry should not be migrated")
+	}
+	if _, ok := cfg.Screens[oldKey]; !ok {
+		t.Fatal("original config was removed after a rejected migration")
+	}
+	if _, ok := cfg.Screens[monitors.getMonitorsId().v1]; ok {
+		t.Fatal("new screen key was written with stale inner uuids")
 	}
 }
 

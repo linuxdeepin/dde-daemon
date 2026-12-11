@@ -7,6 +7,7 @@ package display1
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 	hostname1 "github.com/linuxdeepin/go-dbus-factory/system/org.freedesktop.hostname1"
@@ -440,25 +442,275 @@ func listSysDrmConnectors(dir string) []drmConnector {
 		return nil
 	}
 
-	var connectors []drmConnector
+	type connectorTask struct {
+		dirName string
+		name    string
+	}
+	var tasks []connectorTask
+	seen := make(map[string]struct{}, len(fileInfos))
 	for _, info := range fileInfos {
-		name := info.Name()
-		if !regCardOutput.MatchString(name) {
+		dirName := info.Name()
+		if !regCardOutput.MatchString(dirName) {
 			continue
 		}
 
-		nameParts := strings.SplitN(name, "-", 2)
+		nameParts := strings.SplitN(dirName, "-", 2)
 		if len(nameParts) != 2 || nameParts[1] == "" {
 			continue
 		}
 
-		sysEdid, err := readSysDrmEdid(dir, name)
-		if err != nil || len(sysEdid) == 0 {
+		key := filepath.Join(dir, dirName)
+		seen[key] = struct{}{}
+		sysDrmEdidKnown.Store(key, struct{}{})
+
+		// 只探测物理已连接的 connector：未连接的端口读 edid 必然为空，
+		// 却同样会触发一次内核 DDC 事务，白白拖慢每轮刷新。
+		if !connectorConnected(dir, dirName) {
+			// 断连后不能再沿用旧显示器的 EDID，否则重插新显示器时
+			// 一旦读取超时会把 UUID 指向旧设备。
+			forgetSysDrmEdid(key)
 			continue
 		}
-		connectors = append(connectors, drmConnector{name: nameParts[1], edid: sysEdid})
+
+		tasks = append(tasks, connectorTask{dirName: dirName, name: nameParts[1]})
+	}
+	forgetMissingSysDrmEdids(seen)
+	if len(tasks) == 0 {
+		return nil
+	}
+
+	// 并发读取：单个 connector 的 DDC 事务可能卡满超时，串行读取会让多个
+	// 超时累加，而本函数在持有 mm.mu 时被调用。所有待探测 connector 同时
+	// 开始，单轮总等待时间不会超过一次超时；结果按下标回填，保持目录枚举
+	// 顺序和旧的候选偏好。
+	results := make([]drmConnector, len(tasks))
+	ok := make([]bool, len(tasks))
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for i := 0; i < len(tasks); i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for index := range jobs {
+				task := tasks[index]
+				sysEdid, err := readSysDrmEdidTimeout(dir, task.dirName)
+				if err != nil || len(sysEdid) == 0 {
+					continue
+				}
+				results[index] = drmConnector{name: task.name, edid: sysEdid}
+				ok[index] = true
+			}
+		}()
+	}
+	for index := range tasks {
+		jobs <- index
+	}
+	close(jobs)
+	wg.Wait()
+
+	connectors := make([]drmConnector, 0, len(tasks))
+	for index := range results {
+		if ok[index] {
+			connectors = append(connectors, results[index])
+		}
 	}
 	return connectors
+}
+
+// connectorConnected 判断 connector 是否物理连接。
+// status 为 unknown 时仍可能是可读的显示器（例如 DDC 链路尚未稳定），
+// 不能按未连接处理，否则 UUID 会退化成 X 输出名、已保存布局丢失；
+// 只有明确 disconnected 才跳过。没有 status 文件时返回 true，保持对
+// 测试用伪目录的兼容。
+func connectorConnected(dir, name string) bool {
+	content, err := os.ReadFile(filepath.Join(dir, name, "status"))
+	if err != nil {
+		return true
+	}
+	return strings.TrimSpace(string(content)) != "disconnected"
+}
+
+const (
+	// sysDrmEdidDefaultReadTimeout 是读取单个 connector EDID 的默认超时时间。
+	sysDrmEdidDefaultReadTimeout = 800 * time.Millisecond
+	// sysDrmEdidMaxAttempts 限制同一个 connector 因读取阻塞而遗留的后台
+	// goroutine 数量。sysfs 的 read 无法取消，超过次数后只使用缓存。
+	sysDrmEdidMaxAttempts = 2
+	// sysDrmEdidDefaultRetryInterval 是读取超时后允许再次尝试的默认间隔。
+	sysDrmEdidDefaultRetryInterval = 30 * time.Second
+)
+
+type sysDrmEdidReadResult struct {
+	content []byte
+	err     error
+}
+
+// sysDrmEdidReadState 记录单个 connector 的读取状态。inFlight 为 true 时
+// 可能已超时但后台 read 仍未返回；timedOut 允许在冷却后做有界重试。
+type sysDrmEdidReadState struct {
+	mu          sync.Mutex
+	inFlight    bool
+	timedOut    bool
+	attempt     int
+	outstanding int
+	generation  uint64
+	started     time.Time
+}
+
+var (
+	// sysDrmEdidStates 记录每个 connector 的读取状态，避免同一 connector
+	// 上无限堆积阻塞的 goroutine。
+	sysDrmEdidStates sync.Map
+	// sysDrmEdidKnown 记录上一轮扫描到的 connector 路径，用于发现目录消失后
+	// 清掉旧显示器的缓存。
+	sysDrmEdidKnown sync.Map
+	// sysDrmEdidCache 保存最近一次成功读取的 EDID。读取超时或仍在进行中
+	// 时用它维持显示器身份，避免 UUID 漂移导致布局丢失。
+	sysDrmEdidCache sync.Map
+	// readSysDrmEdidFunc 便于测试注入读取器；生产环境就是 sysfs 读取。
+	readSysDrmEdidFunc = readSysDrmEdid
+	// 以下两个变量便于测试缩短等待；生产环境不要修改。
+	sysDrmEdidTimeout       = sysDrmEdidDefaultReadTimeout
+	sysDrmEdidRetryInterval = sysDrmEdidDefaultRetryInterval
+)
+
+var (
+	errSysDrmEdidInFlight = errors.New("edid read still in flight")
+	errSysDrmEdidTimeout  = errors.New("read edid timeout")
+)
+
+func getCachedSysDrmEdid(key string) []byte {
+	content, ok := sysDrmEdidCache.Load(key)
+	if !ok {
+		return nil
+	}
+	return content.([]byte)
+}
+
+// forgetSysDrmEdid 在 connector 断连时丢弃缓存并递增 generation，
+// 让断连前启动、断连后才返回的读取结果无法再写回缓存。
+// outstanding 不能清零：已经卡在内核 read 里的 goroutine 仍然存在，
+// 反复热插不能绕过 sysDrmEdidMaxAttempts 的限制。
+func forgetSysDrmEdid(key string) {
+	if value, ok := sysDrmEdidStates.Load(key); ok {
+		state := value.(*sysDrmEdidReadState)
+		state.mu.Lock()
+		state.generation++
+		state.inFlight = false
+		state.timedOut = false
+		state.attempt = 0
+		state.started = time.Time{}
+		state.mu.Unlock()
+	}
+	sysDrmEdidCache.Delete(key)
+}
+
+// forgetMissingSysDrmEdids 清理不在本轮目录列表里的 connector 缓存。
+// 例如 connector 目录消失后又在同一路径接入另一台显示器。
+func forgetMissingSysDrmEdids(seen map[string]struct{}) {
+	sysDrmEdidKnown.Range(func(key, _ interface{}) bool {
+		path := key.(string)
+		if _, ok := seen[path]; !ok {
+			forgetSysDrmEdid(path)
+			sysDrmEdidKnown.Delete(key)
+		}
+		return true
+	})
+}
+
+// readSysDrmEdidTimeout 读取 connector 的 EDID，带超时、缓存和有界重试。
+//
+// sysfs 的 edid 读取会触发内核 DDC 事务，慢速或异常设备（拼接器、DP MST、
+// 待机显示器）可能阻塞很久。refreshMonitorsCache 在持有 mm.mu 时调用本函数，
+// 而 apply 会先 GrabServer 再等 mm.mu，一旦阻塞就会把 X 卡死（登录卡住、
+// 任务栏不出现、远程黑屏）。超时后返回缓存值（如果有），宁可让 UUID 退化
+// 成 X 输出名或沿用上次身份，也不要卡住 X。
+//
+// sysfs read 无法取消，因此超时后后台 goroutine 可能仍在运行；这里限制每个
+// connector 最多遗留 sysDrmEdidMaxAttempts 个读取，并在冷却后允许一次重试，
+// 避免永久跳过该 connector，同时不会无限累积阻塞读。
+func readSysDrmEdidTimeout(dir, name string) ([]byte, error) {
+	key := filepath.Join(dir, name)
+	stateValue, _ := sysDrmEdidStates.LoadOrStore(key, &sysDrmEdidReadState{})
+	state := stateValue.(*sysDrmEdidReadState)
+
+	state.mu.Lock()
+	if state.inFlight {
+		canRetry := state.timedOut &&
+			state.attempt < sysDrmEdidMaxAttempts &&
+			time.Since(state.started) >= sysDrmEdidRetryInterval
+		if !canRetry {
+			state.mu.Unlock()
+			if cached := getCachedSysDrmEdid(key); len(cached) > 0 {
+				return cached, nil
+			}
+			return nil, errSysDrmEdidInFlight
+		}
+	}
+	// outstanding 跨断连保留，避免同一 connector 反复热插时无限启动
+	// 卡在内核里的读取 goroutine。
+	if state.outstanding >= sysDrmEdidMaxAttempts {
+		state.mu.Unlock()
+		if cached := getCachedSysDrmEdid(key); len(cached) > 0 {
+			return cached, nil
+		}
+		return nil, errSysDrmEdidInFlight
+	}
+	state.attempt++
+	attempt := state.attempt
+	generation := state.generation
+	state.inFlight = true
+	state.timedOut = false
+	state.started = time.Now()
+	state.outstanding++
+	state.mu.Unlock()
+
+	ch := make(chan sysDrmEdidReadResult, 1)
+	go func() {
+		content, err := readSysDrmEdidFunc(dir, name)
+
+		state.mu.Lock()
+		if state.outstanding > 0 {
+			state.outstanding--
+		}
+		if state.attempt == attempt && state.generation == generation {
+			state.inFlight = false
+			state.timedOut = false
+			// 成功/失败都已结束，重置重试计数；否则多次成功读取后
+			// attempt 会累积到上限，让后续超时无法再重试。
+			state.attempt = 0
+			if err == nil && len(content) > 0 {
+				sysDrmEdidCache.Store(key, content)
+			}
+		}
+		state.mu.Unlock()
+		ch <- sysDrmEdidReadResult{content: content, err: err}
+	}()
+
+	timer := time.NewTimer(sysDrmEdidTimeout)
+	defer timer.Stop()
+	select {
+	case result := <-ch:
+		if result.err != nil || len(result.content) == 0 {
+			if cached := getCachedSysDrmEdid(key); len(cached) > 0 {
+				return cached, nil
+			}
+		}
+		return result.content, result.err
+	case <-timer.C:
+		state.mu.Lock()
+		if state.attempt == attempt && state.generation == generation {
+			state.timedOut = true
+		}
+		state.mu.Unlock()
+
+		if cached := getCachedSysDrmEdid(key); len(cached) > 0 {
+			logger.Warningf("read %s edid timeout after %v, use cached edid", key, sysDrmEdidTimeout)
+			return cached, nil
+		}
+		logger.Warningf("read %s edid timeout after %v, skip this connector", key, sysDrmEdidTimeout)
+		return nil, errSysDrmEdidTimeout
+	}
 }
 
 // matchConnectorNames 返回 EDID 匹配的 connector 名，保持目录枚举顺序，
