@@ -818,6 +818,13 @@ func (a *Audio) init() error {
 	if err != nil {
 		return err
 	}
+
+	a.eventChan = make(chan *pulse.Event, 100)
+	a.stateChan = make(chan int, 10)
+	a.quit = make(chan struct{})
+	a.ctx.AddEventChan(a.eventChan)
+	a.ctx.AddStateChan(a.stateChan)
+
 	// 加载module-null-sink，噪音抑制时，将sink-input端口Echo-Cancel Playback引入到null-sink
 	a.LoadNullSinkModule()
 	GetConfigKeeper().Load()
@@ -833,12 +840,6 @@ func (a *Audio) init() error {
 	a.setPropCards(a.cards.string())
 	a.setPropCardsWithoutUnavailable(a.cards.stringWithoutUnavailable())
 	a.PropsMu.Unlock()
-
-	a.eventChan = make(chan *pulse.Event, 100)
-	a.stateChan = make(chan int, 10)
-	a.quit = make(chan struct{})
-	a.ctx.AddEventChan(a.eventChan)
-	a.ctx.AddStateChan(a.stateChan)
 
 	go a.handleEvent()
 	go a.handleStateChanged()
