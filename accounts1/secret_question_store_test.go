@@ -7,7 +7,6 @@ package accounts
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -199,11 +198,6 @@ func TestValidateSecretQuestionList(t *testing.T) {
 		}, wantErr: true},
 		{name: "line break", list: map[int][]byte{
 			1: []byte("salt1\n"), 2: []byte("salt2"), 3: []byte("salt3"),
-		}, wantErr: true},
-		{name: "oversized answer", list: map[int][]byte{
-			1: []byte(strings.Repeat("a", maxSecretQuestionAnswerSize+1)),
-			2: []byte("salt2"),
-			3: []byte("salt3"),
 		}, wantErr: true},
 	}
 

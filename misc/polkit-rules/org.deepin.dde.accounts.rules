@@ -8,3 +8,16 @@ polkit.addRule(function(action, subject) {
         }
     }
 });
+
+// 安全问题验证/重置密码路径：lightdm（greeter）或目标用户本人均须处于活动会话，
+// 其余调用方（含非活跃会话中的上述用户）直接拒绝。
+polkit.addRule(function(action, subject) {
+    if (action.id === "org.deepin.dde.accounts.reset-password") {
+        if ((subject.user === "lightdm"
+                || subject.user === action.lookup("user"))
+            && subject.active) {
+            return polkit.Result.YES;
+        }
+        return polkit.Result.NO;
+    }
+});

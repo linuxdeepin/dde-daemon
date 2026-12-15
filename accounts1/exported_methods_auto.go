@@ -140,6 +140,20 @@ func (v *User) GetExportedMethods() dbusutil.ExportedMethods {
 			OutArgs: []string{"list"},
 		},
 		{
+			Name:    "GetSqLimits",
+			Fn:      v.GetSqLimits,
+			OutArgs: []string{"locked", "maxTries", "numFailures", "unlockTime"},
+		},
+		{
+			Name:    "HasSecretKey",
+			Fn:      v.HasSecretKey,
+			OutArgs: []string{"outArg0"},
+		},
+		{
+			Name: "InvalidateVerificationSession",
+			Fn:   v.InvalidateVerificationSession,
+		},
+		{
 			Name:    "IsPasswordExpired",
 			Fn:      v.IsPasswordExpired,
 			OutArgs: []string{"outArg0"},
@@ -148,6 +162,11 @@ func (v *User) GetExportedMethods() dbusutil.ExportedMethods {
 			Name:    "PasswordExpiredInfo",
 			Fn:      v.PasswordExpiredInfo,
 			OutArgs: []string{"expiredStatus", "dayLeft"},
+		},
+		{
+			Name:   "ResetPassword",
+			Fn:     v.ResetPassword,
+			InArgs: []string{"passwordFd"},
 		},
 		{
 			Name:   "SetAutomaticLogin",
@@ -242,7 +261,7 @@ func (v *User) GetExportedMethods() dbusutil.ExportedMethods {
 		{
 			Name:   "SetSecretQuestions",
 			Fn:     v.SetSecretQuestions,
-			InArgs: []string{"list"},
+			InArgs: []string{"questionsFd"},
 		},
 		{
 			Name:   "SetShell",
@@ -282,6 +301,12 @@ func (v *User) GetExportedMethods() dbusutil.ExportedMethods {
 			Name:    "VerifySecretQuestions",
 			Fn:      v.VerifySecretQuestions,
 			InArgs:  []string{"answers"},
+			OutArgs: []string{"failed"},
+		},
+		{
+			Name:    "VerifySecretQuestionsForReset",
+			Fn:      v.VerifySecretQuestionsForReset,
+			InArgs:  []string{"answersFd"},
 			OutArgs: []string{"failed"},
 		},
 	}

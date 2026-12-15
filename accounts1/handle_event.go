@@ -299,11 +299,15 @@ func (m *Manager) deleteUser(uid string) {
 
 	user := m.getUserByUid(uid)
 	if user != nil {
+		// Cancel pending writers before removing the store so a late write
+		// cannot recreate the deleted account's recovery answers.
+		sqPipeSessions.cancelUser(user.UserName, user.Uid)
+		verifiedSessions.invalidateUser(user.UserName, user.Uid)
 		user.clearFingers()
 		user.clearSecretQuestions()
 		// The username can be reused by a later account; drop the lockout
 		// state so the new account does not inherit it.
-		secretQuestionVerifyLimiter.reset(user.UserName)
+		sqReset(user.UserName)
 	} else {
 		logger.Warningf("uid %s not found", uid)
 	}

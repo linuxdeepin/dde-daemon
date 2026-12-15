@@ -28,17 +28,19 @@ import (
 
 // #nosec G101
 const (
-	polkitActionUserAdministration     = "org.deepin.dde.accounts.user-administration"
-	polkitActionChangeOwnData          = "org.deepin.dde.accounts.change-own-user-data"
-	polkitActionEnableAutoLogin        = "org.deepin.dde.accounts.enable-auto-login"
-	polkitActionDisableAutoLogin       = "org.deepin.dde.accounts.disable-auto-login"
-	polkitActionEnableNoPasswordLogin  = "org.deepin.dde.accounts.enable-nopass-login"
-	polkitActionDisableNoPasswordLogin = "org.deepin.dde.accounts.disable-nopass-login"
-	polkitActionEnableWechatAuth       = "org.deepin.dde.accounts.enable-wechat-auth"
-	polkitActionDisableWechatAuth      = "org.deepin.dde.accounts.disable-wechat-auth"
-	polkitActionSetKeyboardLayout      = "org.deepin.dde.accounts.set-keyboard-layout"
-	polkitActionEnableQuickLogin       = "org.deepin.dde.accounts.enable-quick-login"
-	polkitActionDisableQuickLogin      = "org.deepin.dde.accounts.disable-quick-login"
+	polkitActionUserAdministration      = "org.deepin.dde.accounts.user-administration"
+	polkitActionChangeOwnData           = "org.deepin.dde.accounts.change-own-user-data"
+	polkitActionChangeSecurityQuestions = "org.deepin.dde.accounts.change-security-questions"
+	polkitActionResetPassword           = "org.deepin.dde.accounts.reset-password"
+	polkitActionEnableAutoLogin         = "org.deepin.dde.accounts.enable-auto-login"
+	polkitActionDisableAutoLogin        = "org.deepin.dde.accounts.disable-auto-login"
+	polkitActionEnableNoPasswordLogin   = "org.deepin.dde.accounts.enable-nopass-login"
+	polkitActionDisableNoPasswordLogin  = "org.deepin.dde.accounts.disable-nopass-login"
+	polkitActionEnableWechatAuth        = "org.deepin.dde.accounts.enable-wechat-auth"
+	polkitActionDisableWechatAuth       = "org.deepin.dde.accounts.disable-wechat-auth"
+	polkitActionSetKeyboardLayout       = "org.deepin.dde.accounts.set-keyboard-layout"
+	polkitActionEnableQuickLogin        = "org.deepin.dde.accounts.enable-quick-login"
+	polkitActionDisableQuickLogin       = "org.deepin.dde.accounts.disable-quick-login"
 
 	systemLocaleFile  = "/etc/default/locale"
 	systemdLocaleFile = "/etc/locale.conf"
@@ -171,7 +173,13 @@ func checkAccountType(accountType int) error {
 }
 
 func checkAuth(actionId string, sysBusName string) error {
-	ret, err := checkAuthByPolkit(actionId, sysBusName)
+	return checkAuthWithUser(actionId, sysBusName, "")
+}
+
+// checkAuthWithUser is checkAuth with the target user carried in the polkit
+// details, so the polkit rules can match subject.user against it.
+func checkAuthWithUser(actionId string, sysBusName string, targetUser string) error {
+	ret, err := checkAuthByPolkitWithUser(actionId, sysBusName, targetUser)
 	if err != nil {
 		return err
 	}
@@ -190,6 +198,11 @@ func checkAuth(actionId string, sysBusName string) error {
 }
 
 func checkAuthByPolkit(actionId string, sysBusName string) (ret polkit.AuthorizationResult, err error) {
+	return checkAuthByPolkitWithUser(actionId, sysBusName, "")
+}
+
+func checkAuthByPolkitWithUser(actionId string, sysBusName string,
+	targetUser string) (ret polkit.AuthorizationResult, err error) {
 	systemBus, err := dbus.SystemBus()
 	if err != nil {
 		return
@@ -198,8 +211,16 @@ func checkAuthByPolkit(actionId string, sysBusName string) (ret polkit.Authoriza
 	subject := polkit.MakeSubject(polkit.SubjectKindSystemBusName)
 	subject.SetDetail("name", sysBusName)
 
+	details := getPolkitDetail(actionId)
+	if targetUser != "" {
+		if details == nil {
+			details = make(map[string]string)
+		}
+		details["user"] = targetUser
+	}
+
 	ret, err = authority.CheckAuthorization(0, subject,
-		actionId, nil,
+		actionId, details,
 		polkit.CheckAuthorizationFlagsAllowUserInteraction, "")
 	if err != nil {
 		logger.Warningf("call check auth failed, err: %v", err)
@@ -207,6 +228,19 @@ func checkAuthByPolkit(actionId string, sysBusName string) (ret polkit.Authoriza
 	}
 	logger.Debugf("call check auth success, ret: %v", ret)
 	return
+}
+
+// getPolkitDetail returns action specific polkit details. Changing security
+// questions is a password reset entry, so it must only accept password
+// authentication (exAuth) and never fingerprint or face.
+func getPolkitDetail(actionId string) map[string]string {
+	if actionId == polkitActionChangeSecurityQuestions {
+		return map[string]string{
+			"exAuth":      "true",
+			"exAuthFlags": "1",
+		}
+	}
+	return nil
 }
 
 func getDetailsKey(details map[string]dbus.Variant, key string) (interface{}, error) {

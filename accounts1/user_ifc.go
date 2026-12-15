@@ -18,15 +18,19 @@ import "C"
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -35,6 +39,7 @@ import (
 	"github.com/linuxdeepin/dde-api/lang_info"
 	"github.com/linuxdeepin/dde-daemon/accounts1/users"
 	"github.com/linuxdeepin/dde-daemon/common/sessionmsg"
+	authenticate "github.com/linuxdeepin/go-dbus-factory/system/org.deepin.dde.authenticate1"
 	"github.com/linuxdeepin/go-lib/dbusutil"
 	"github.com/linuxdeepin/go-lib/gdkpixbuf"
 	"github.com/linuxdeepin/go-lib/imgutil"
@@ -1181,11 +1186,6 @@ func openSecretQuestionsFile(path string) (*os.File, error) {
 
 const secretQuestionCount = 3
 
-// maxSecretQuestionAnswerSize bounds one stored salt+hash entry. A real
-// crypt(3) result is a few hundred bytes; accepting unbounded D-Bus byte
-// arrays would let a caller fill /var/lib and make the store unparsable.
-const maxSecretQuestionAnswerSize = 4096
-
 type secretQuestion struct {
 	id   int
 	salt string
@@ -1367,45 +1367,46 @@ func (u *User) GetSecretQuestions(sender dbus.Sender) (list []int, err *dbus.Err
 	return list, nil
 }
 
-func (u *User) VerifySecretQuestions(sender dbus.Sender, answers map[int]string) ([]int, *dbus.Error) {
-	if err := u.checkAuth(sender, true, polkitActionChangeOwnData); err != nil {
-		return nil, dbusutil.ToError(err)
-	}
-
+// verifySecretAnswersOnDisk loads the stored questions of the user and checks
+// the given answers against them. A missing or malformed store is an error so
+// callers count it as a failed attempt instead of a pass.
+func (u *User) verifySecretAnswersOnDisk(username string, answers map[int]string) ([]int, error) {
 	if err := prepareSecretQuestionsStore(); err != nil {
 		logger.Warningf("failed to secure secret question store: %v", err)
 	}
 
-	// Hold the verify lock across the check and the outcome accounting so
-	// concurrent rounds cannot all pass the check before any failure lands.
-	secretQuestionVerifyLimiter.verifyMu.Lock()
-	defer secretQuestionVerifyLimiter.verifyMu.Unlock()
-
-	if locked, remain := secretQuestionVerifyLimiter.locked(u.UserName); locked {
-		return nil, dbusutil.ToError(xerrors.Errorf("too many failed attempts, retry in %s",
-			remain.Round(time.Second)))
+	questions, err := loadSecretQuestions(secretQuestionDirectory, username)
+	if err != nil {
+		return nil, err
 	}
 
-	questions, loadErr := loadSecretQuestions(secretQuestionDirectory, u.UserName)
-	if loadErr != nil {
-		secretQuestionVerifyLimiter.recordFailure(u.UserName)
-		return nil, dbusutil.ToError(loadErr)
+	return verifySecretAnswers(questions, answers)
+}
+
+func (u *User) VerifySecretQuestions(sender dbus.Sender, answers map[int]string) (failed []int, err *dbus.Error) {
+	if err := u.checkAuth(sender, true, polkitActionChangeOwnData); err != nil {
+		return nil, dbusutil.ToError(err)
 	}
 
-	failed, verifyErr := verifySecretAnswers(questions, answers)
+	username := u.UserName
+	failed, verifyErr := sqVerify(username, func() ([]int, error) {
+		// Malformed or incomplete answers are guesses too: verifySecretAnswersOnDisk
+		// returns an error so the limiter counts them as a failed attempt.
+		return u.verifySecretAnswersOnDisk(username, answers)
+	})
 	if verifyErr != nil {
-		// Malformed or incomplete answers are guesses too: count them so a
-		// caller cannot dodge the limiter by sending a partial answer set.
-		secretQuestionVerifyLimiter.recordFailure(u.UserName)
+		if verifyErr == errSqLimitLocked {
+			logger.Warningf("[VerifySecretQuestions] verification denied for user=%s: locked", username)
+		} else {
+			logger.Warningf("[VerifySecretQuestions] verification error for user=%s: %v", username, verifyErr)
+		}
 		return nil, dbusutil.ToError(verifyErr)
 	}
 
-	if len(failed) == 0 {
-		secretQuestionVerifyLimiter.reset(u.UserName)
-	} else {
-		secretQuestionVerifyLimiter.recordFailure(u.UserName)
+	if len(failed) > 0 {
+		logger.Warningf("[VerifySecretQuestions] verification failed for user=%s, failed questions=%v",
+			username, failed)
 	}
-
 	return failed, nil
 }
 
@@ -1418,9 +1419,8 @@ func validateSecretQuestionList(list map[int][]byte) error {
 		if id <= 0 {
 			return xerrors.Errorf("invalid secret question id %d", id)
 		}
-		if len(encryptedAnswer) == 0 || len(encryptedAnswer) > maxSecretQuestionAnswerSize {
-			return xerrors.Errorf("invalid secret answer length %d for question %d",
-				len(encryptedAnswer), id)
+		if len(encryptedAnswer) == 0 {
+			return xerrors.Errorf("empty secret answer for question %d", id)
 		}
 		if bytes.ContainsAny(encryptedAnswer, "\r\n") {
 			return xerrors.Errorf("secret answer for question %d contains a line break", id)
@@ -1430,31 +1430,583 @@ func validateSecretQuestionList(list map[int][]byte) error {
 	return nil
 }
 
-func (u *User) SetSecretQuestions(sender dbus.Sender, list map[int][]byte) *dbus.Error {
-	err := u.checkAuth(sender, false, polkitActionChangeOwnData)
-	if err != nil {
-		return dbusutil.ToError(err)
+const (
+	// maxQuestionPayload bounds the payload accepted over the D-Bus unix fd.
+	maxQuestionPayload = 10 * 1024
+	// sqReadTimeout bounds how long the daemon waits for the client payload so
+	// an authorized caller cannot pin a goroutine and a file descriptor forever.
+	sqReadTimeout = 10 * time.Minute
+)
+
+// sqSetPayload is the JSON document a client writes into the pipe.
+type sqSetPayload struct {
+	Committed bool                        `json:"committed"`
+	Questions []secretQuestionPayloadItem `json:"questions"`
+}
+
+type secretQuestionPayloadItem struct {
+	ID              int    `json:"id"`
+	EncryptedAnswer []byte `json:"encryptedAnswer"`
+}
+
+// toQuestionMap converts the payload into the map accepted by
+// validateSecretQuestionList. Duplicated ids are rejected explicitly because a
+// map would silently collapse them.
+func (p *sqSetPayload) toQuestionMap() (map[int][]byte, error) {
+	if len(p.Questions) != secretQuestionCount {
+		return nil, xerrors.Errorf("expected %d secret questions, got %d",
+			secretQuestionCount, len(p.Questions))
+	}
+
+	list := make(map[int][]byte, len(p.Questions))
+	for _, item := range p.Questions {
+		if _, ok := list[item.ID]; ok {
+			return nil, xerrors.Errorf("duplicate secret question id %d", item.ID)
+		}
+		list[item.ID] = item.EncryptedAnswer
 	}
 
 	if err := validateSecretQuestionList(list); err != nil {
-		logger.Warningf("invalid secret question payload for user=%s: %v", u.UserName, err)
-		return &dbus.ErrMsgInvalidArg
+		return nil, err
 	}
 
-	err = prepareSecretQuestionsStore()
-	if err != nil {
-		return dbusutil.ToError(err)
+	return list, nil
+}
+
+// questionStoreContent renders the store file content in a stable order.
+func questionStoreContent(list map[int][]byte) []byte {
+	ids := make([]int, 0, len(list))
+	for id := range list {
+		ids = append(ids, id)
 	}
+	sort.Ints(ids)
 
 	var content bytes.Buffer
-	for id, encryptedAnswer := range list {
+	for _, id := range ids {
 		content.WriteString(strconv.Itoa(id))
 		content.WriteRune(':')
-		content.Write(encryptedAnswer)
+		content.Write(list[id])
 		content.WriteRune('\n')
 	}
 
-	return dbusutil.ToError(writeSecretQuestions(secretQuestionDirectory, u.UserName, content.Bytes()))
+	return content.Bytes()
+}
+
+// closeUnixFD closes a file descriptor received over D-Bus. The library does
+// not close it automatically, so every early return must call this.
+func closeUnixFD(fd dbus.UnixFD) {
+	if fd < 0 {
+		return
+	}
+	if err := syscall.Close(int(fd)); err != nil {
+		logger.Debugf("close D-Bus unix fd %d failed: %v", fd, err)
+	}
+}
+
+func readPayloadFromFD(fd dbus.UnixFD) ([]byte, error) {
+	if fd < 0 {
+		return nil, xerrors.Errorf("invalid unix fd %d", fd)
+	}
+	file := os.NewFile(uintptr(fd), "")
+	if file == nil {
+		return nil, xerrors.Errorf("invalid unix fd %d", fd)
+	}
+	defer file.Close()
+
+	return io.ReadAll(io.LimitReader(file, maxQuestionPayload))
+}
+
+type sqAnswersPayload struct {
+	Answers map[int]string `json:"answers"`
+}
+
+func readAnswersFromFD(fd dbus.UnixFD) (map[int]string, error) {
+	data, err := readPayloadFromFD(fd)
+	if err != nil {
+		return nil, err
+	}
+
+	var payload sqAnswersPayload
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return nil, err
+	}
+
+	return payload.Answers, nil
+}
+
+type sqPasswordPayload struct {
+	NewPassword string `json:"newPassword"`
+}
+
+func readPasswordFromFD(fd dbus.UnixFD) (string, error) {
+	data, err := readPayloadFromFD(fd)
+	if err != nil {
+		return "", err
+	}
+
+	var payload sqPasswordPayload
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return "", err
+	}
+
+	return payload.NewPassword, nil
+}
+
+const verifiedSessionTTL = 5 * time.Minute
+
+// verifiedSession records a successful security question verification so that
+// ResetPassword can be called once without re-verifying. The account identity
+// (username + UID) is bound to the proof so deleting or renaming an account and
+// reusing its username cannot inherit an old reset session.
+type verifiedSession struct {
+	username  string
+	uid       string
+	expiresAt time.Time
+}
+
+type verifiedSessionStore struct {
+	mu       sync.Mutex
+	sessions map[string]*verifiedSession
+}
+
+var verifiedSessions = &verifiedSessionStore{sessions: make(map[string]*verifiedSession)}
+
+func (s *verifiedSessionStore) store(sender, username, uid string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// Verify the account still exists with the same identity while holding
+	// the store lock, so a concurrent delete/rename cannot leave a stale proof.
+	info, err := users.GetUserInfoByUid(uid)
+	if err != nil || info.Name != username {
+		logger.Warningf("[secretQuestion] drop verified session for account identity change: user=%s uid=%s",
+			username, uid)
+		return
+	}
+
+	s.sessions[sender] = &verifiedSession{
+		username:  username,
+		uid:       uid,
+		expiresAt: time.Now().Add(verifiedSessionTTL),
+	}
+}
+
+func (s *verifiedSessionStore) take(sender string) (*verifiedSession, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	session, ok := s.sessions[sender]
+	if ok {
+		delete(s.sessions, sender)
+	}
+	return session, ok
+}
+
+func (s *verifiedSessionStore) invalidate(sender string) {
+	s.mu.Lock()
+	delete(s.sessions, sender)
+	s.mu.Unlock()
+}
+
+func (s *verifiedSessionStore) invalidateUser(username, uid string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for sender, session := range s.sessions {
+		if session == nil || session.username == username || (uid != "" && session.uid == uid) {
+			delete(s.sessions, sender)
+		}
+	}
+}
+
+func (s *verifiedSessionStore) cleanupExpired(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for sender, session := range s.sessions {
+		if session == nil || session.expiresAt.Before(now) {
+			delete(s.sessions, sender)
+		}
+	}
+}
+
+var errSqPipeSessionStale = xerrors.New("security question session is no longer active")
+
+// sqPipeSession tracks a pending SetSecretQuestions operation. Sessions are
+// keyed by caller and target account so one caller configuring multiple
+// accounts does not cancel unrelated setups, while a new setup for the same
+// account cancels the previous one.
+type sqPipeSession struct {
+	key      string
+	sender   string
+	username string
+	uid      string
+	cancel   context.CancelFunc
+}
+
+type sqPipeSessionStore struct {
+	mu       sync.Mutex
+	sessions map[string]*sqPipeSession
+}
+
+var sqPipeSessions = &sqPipeSessionStore{sessions: make(map[string]*sqPipeSession)}
+
+func sqPipeSessionKey(sender, uid string) string {
+	return sender + "\x00" + uid
+}
+
+func (s *sqPipeSessionStore) register(sender, username, uid string, cancel context.CancelFunc) *sqPipeSession {
+	key := sqPipeSessionKey(sender, uid)
+	entry := &sqPipeSession{
+		key:      key,
+		sender:   sender,
+		username: username,
+		uid:      uid,
+		cancel:   cancel,
+	}
+
+	s.mu.Lock()
+	old := s.sessions[key]
+	s.sessions[key] = entry
+	s.mu.Unlock()
+
+	if old != nil && old != entry && old.cancel != nil {
+		old.cancel()
+	}
+	return entry
+}
+
+func (s *sqPipeSessionStore) release(entry *sqPipeSession) {
+	if entry == nil {
+		return
+	}
+
+	s.mu.Lock()
+	if s.sessions[entry.key] == entry {
+		delete(s.sessions, entry.key)
+	}
+	s.mu.Unlock()
+}
+
+// commit performs the write while holding the session lock and only when the
+// entry is still the current session. This prevents a cancelled/older writer
+// from overwriting newer questions or recreating questions for a deleted user.
+func (s *sqPipeSessionStore) commit(entry *sqPipeSession, fn func() error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if entry == nil || s.sessions[entry.key] != entry {
+		return errSqPipeSessionStale
+	}
+	return fn()
+}
+
+func (s *sqPipeSessionStore) cancelUser(username, uid string) {
+	var cancels []context.CancelFunc
+
+	s.mu.Lock()
+	for key, entry := range s.sessions {
+		if entry == nil || (uid != "" && entry.uid == uid) || (username != "" && entry.username == username) {
+			delete(s.sessions, key)
+			if entry != nil && entry.cancel != nil {
+				cancels = append(cancels, entry.cancel)
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
+// SetSecretQuestions accepts the questions over a pipe: the caller passes the
+// read end, the daemon authenticates first and only then starts reading.
+// The caller commits by writing the JSON payload and closing the write end;
+// closing the write end without data cancels the operation.
+func (u *User) SetSecretQuestions(sender dbus.Sender, questionsFd dbus.UnixFD) *dbus.Error {
+	username := u.UserName
+	uid := u.Uid
+	key := string(sender)
+	logger.Infof("[SetSecretQuestions] user=%s", username)
+
+	if questionsFd < 0 {
+		return dbusutil.ToError(xerrors.New("invalid questions fd"))
+	}
+	readerFile := os.NewFile(uintptr(questionsFd), "")
+	if readerFile == nil {
+		_ = syscall.Close(int(questionsFd))
+		return dbusutil.ToError(xerrors.New("invalid questions fd"))
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	entry := sqPipeSessions.register(key, username, uid, cancel)
+
+	dropSession := func() {
+		cancel()
+		sqPipeSessions.release(entry)
+	}
+
+	connUID, err := u.service.GetConnUID(key)
+	if err != nil {
+		logger.Warningf("[SetSecretQuestions] get conn uid failed for user=%s sender=%s: %v",
+			username, key, err)
+		readerFile.Close()
+		dropSession()
+		return dbusutil.ToError(err)
+	}
+
+	if u.isSelf(connUID) {
+		// Changing own questions only accepts password authentication.
+		err = checkAuth(polkitActionChangeSecurityQuestions, key)
+	} else {
+		// checkAuth upgrades the action to user-administration for other users.
+		err = u.checkAuth(sender, false, polkitActionChangeOwnData)
+	}
+	if err != nil {
+		readerFile.Close()
+		dropSession()
+		logger.Warningf("[SetSecretQuestions] auth failed for user=%s: %v", username, err)
+		return dbusutil.ToError(err)
+	}
+
+	go func() {
+		defer cancel()
+		defer sqPipeSessions.release(entry)
+		defer readerFile.Close()
+
+		type readResult struct {
+			data []byte
+			err  error
+		}
+		ch := make(chan readResult, 1)
+		go func() {
+			data, readErr := io.ReadAll(io.LimitReader(readerFile, maxQuestionPayload))
+			ch <- readResult{data: data, err: readErr}
+		}()
+
+		timer := time.NewTimer(sqReadTimeout)
+		defer timer.Stop()
+
+		select {
+		case <-ctx.Done():
+			logger.Infof("[SetSecretQuestions] cancelled for user=%s", username)
+			return
+		case <-timer.C:
+			logger.Warningf("[SetSecretQuestions] payload timeout for user=%s", username)
+			return
+		case result := <-ch:
+			if result.err != nil {
+				logger.Warningf("[SetSecretQuestions] read error: %v", result.err)
+				return
+			}
+			if len(result.data) == 0 {
+				logger.Infof("[SetSecretQuestions] empty data (cancelled) for user=%s", username)
+				return
+			}
+
+			var payload sqSetPayload
+			if err := json.Unmarshal(result.data, &payload); err != nil {
+				logger.Warningf("[SetSecretQuestions] invalid json: %v", err)
+				return
+			}
+			if !payload.Committed {
+				logger.Infof("[SetSecretQuestions] not committed, discarded for user=%s", username)
+				return
+			}
+
+			list, err := payload.toQuestionMap()
+			if err != nil {
+				logger.Warningf("[SetSecretQuestions] invalid payload: %v", err)
+				return
+			}
+
+			err = sqPipeSessions.commit(entry, func() error {
+				info, lookupErr := users.GetUserInfoByUid(uid)
+				if lookupErr != nil {
+					return xerrors.Errorf("account %s no longer exists: %w", username, lookupErr)
+				}
+				if info.Name != username {
+					return xerrors.Errorf("account %s was renamed to %s", username, info.Name)
+				}
+				if err := prepareSecretQuestionsStore(); err != nil {
+					return err
+				}
+				return writeSecretQuestions(secretQuestionDirectory, username,
+					questionStoreContent(list))
+			})
+			if err != nil {
+				logger.Warningf("[SetSecretQuestions] save failed for user=%s: %v", username, err)
+				return
+			}
+			logger.Infof("[SetSecretQuestions] saved for user=%s", username)
+		}
+	}()
+
+	return nil
+}
+
+// VerifySecretQuestionsForReset verifies the answers in the password reset
+// flow and, on success, opens a one-time session for ResetPassword.
+func (u *User) VerifySecretQuestionsForReset(sender dbus.Sender,
+	answersFd dbus.UnixFD) (failed []int, err *dbus.Error) {
+	username := u.UserName
+	uid := u.Uid
+	logger.Infof("[VerifySecretQuestionsForReset] user=%s", username)
+
+	if authErr := checkAuthWithUser(polkitActionResetPassword, string(sender), username); authErr != nil {
+		closeUnixFD(answersFd)
+		logger.Warningf("[VerifySecretQuestionsForReset] auth failed for user=%s: %v",
+			username, authErr)
+		err = dbusutil.ToError(authErr)
+		return
+	}
+
+	if !sqAllow(username) {
+		closeUnixFD(answersFd)
+		logger.Infof("[VerifySecretQuestionsForReset] user=%s security questions locked", username)
+		err = dbusutil.ToError(errSqLimitLocked)
+		return
+	}
+
+	answers, readErr := readAnswersFromFD(answersFd)
+	if readErr != nil {
+		logger.Warningf("[VerifySecretQuestionsForReset] failed to read fd: %v", readErr)
+		err = dbusutil.ToError(xerrors.New("failed to read payload"))
+		return
+	}
+
+	failed, verifyErr := sqVerify(username, func() ([]int, error) {
+		return u.verifySecretAnswersOnDisk(username, answers)
+	})
+	if verifyErr != nil {
+		err = dbusutil.ToError(verifyErr)
+		if verifyErr == errSqLimitLocked {
+			logger.Infof("[VerifySecretQuestionsForReset] user=%s security questions locked", username)
+		} else {
+			logger.Warningf("[VerifySecretQuestionsForReset] verification error for user=%s: %v",
+				username, verifyErr)
+		}
+		return
+	}
+
+	if len(failed) == 0 {
+		verifiedSessions.store(string(sender), username, uid)
+		logger.Infof("[VerifySecretQuestionsForReset] user=%s verification passed", username)
+	} else {
+		logger.Infof("[VerifySecretQuestionsForReset] user=%s verification failed, failed questions=%v",
+			username, failed)
+	}
+
+	return
+}
+
+// ResetPassword resets the password of a user whose security questions were
+// verified in this session.
+func (u *User) ResetPassword(sender dbus.Sender, passwordFd dbus.UnixFD) *dbus.Error {
+	logger.Infof("[ResetPassword] user=%s", u.UserName)
+
+	if authErr := checkAuthWithUser(polkitActionResetPassword, string(sender), u.UserName); authErr != nil {
+		closeUnixFD(passwordFd)
+		logger.Warningf("[ResetPassword] auth failed for user=%s: %v", u.UserName, authErr)
+		return dbusutil.ToError(authErr)
+	}
+
+	newPassword, readErr := readPasswordFromFD(passwordFd)
+	if readErr != nil {
+		logger.Warningf("[ResetPassword] failed to read fd: %v", readErr)
+		return dbusutil.ToError(xerrors.New("failed to read payload"))
+	}
+	if len(newPassword) == 0 {
+		logger.Warning("[ResetPassword] empty password")
+		return dbusutil.ToError(xerrors.New("invalid password"))
+	}
+
+	session, ok := verifiedSessions.take(string(sender))
+	if !ok {
+		logger.Warning("[ResetPassword] no verified session for caller")
+		return dbusutil.ToError(xerrors.New("verification required"))
+	}
+	if session == nil || session.expiresAt.Before(time.Now()) {
+		logger.Warning("[ResetPassword] invalid or expired session")
+		return dbusutil.ToError(xerrors.New("session expired"))
+	}
+	if session.username != u.UserName || session.uid != u.Uid {
+		logger.Warningf("[ResetPassword] session identity mismatch: sessionUser=%s sessionUid=%s user=%s uid=%s",
+			session.username, session.uid, u.UserName, u.Uid)
+		return dbusutil.ToError(xerrors.New("session does not match user"))
+	}
+
+	// The /etc/shadow entry of a just created user may not be visible through
+	// NSS yet, so wait for it before changing the password.
+	for count := 10; ; count-- {
+		_, err := users.GetShadowInfo(u.UserName)
+		if err == nil {
+			break
+		}
+		if count == 1 {
+			logger.Warningf("[ResetPassword] timeout waiting for shadow info for user: %s", u.UserName)
+			return dbusutil.ToError(err)
+		}
+		time.Sleep(time.Second)
+	}
+
+	if err := users.ModifyPasswd(newPassword, u.UserName); err != nil {
+		logger.Warningf("[ResetPassword] modify password failed for user %s: %v", u.UserName, err)
+		return dbusutil.ToError(err)
+	}
+	logger.Infof("[ResetPassword] password changed successfully for user: %s", u.UserName)
+
+	auth := authenticate.NewAuthenticate(u.service.Conn())
+	if err := auth.ResetLimits(0, u.UserName); err != nil {
+		logger.Warningf("[ResetPassword] reset limits failed: %v", err)
+	}
+
+	sqReset(u.UserName)
+
+	// The password changed without the original one, so the login keyring can
+	// no longer be unlocked and must be removed.
+	if err := removeLoginKeyring(u); err != nil {
+		logger.Warningf("[ResetPassword] remove login keyring failed: %v", err)
+	}
+
+	return nil
+}
+
+// InvalidateVerificationSession lets the caller drop its verification session,
+// for example when the reset password dialog is closed.
+func (u *User) InvalidateVerificationSession(sender dbus.Sender) *dbus.Error {
+	verifiedSessions.invalidate(string(sender))
+	logger.Infof("[InvalidateVerificationSession] session invalidated for sender=%s", string(sender))
+	return nil
+}
+
+// startVerifiedSessionCleaner periodically removes expired verification sessions.
+func startVerifiedSessionCleaner() {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+
+	for now := range ticker.C {
+		verifiedSessions.cleanupExpired(now)
+	}
+}
+
+// GetSqLimits returns the security question verification limits of the user.
+func (u *User) GetSqLimits(sender dbus.Sender) (locked bool, maxTries int, numFailures int,
+	unlockTime string, busErr *dbus.Error) {
+	if authErr := u.checkAuth(sender, true, polkitActionChangeOwnData); authErr != nil {
+		logger.Warningf("[GetSqLimits] access denied for user=%s: %v", u.UserName, authErr)
+		return false, 0, 0, "", dbusutil.ToError(authErr)
+	}
+
+	locked, maxTries, numFailures, unlockAt := sqGetLimits(u.UserName)
+	if !unlockAt.IsZero() {
+		unlockTime = unlockAt.Format(time.RFC3339)
+	}
+	logger.Infof("[GetSqLimits] user=%s locked=%v maxTries=%d numFailures=%d unlockTime=%s",
+		u.UserName, locked, maxTries, numFailures, unlockTime)
+
+	return
 }
 
 func (u *User) SetSecretKey(sender dbus.Sender, secretKey string) *dbus.Error {
@@ -1491,6 +2043,28 @@ func (u *User) GetSecretKey(sender dbus.Sender, username string) (string, *dbus.
 		return string(key), dbusutil.ToError(err)
 	}
 	return string(key), nil
+}
+
+// HasSecretKey reports whether the user has registered a UADP secret key.
+// It returns a boolean only, so no authorization is required; the greeter and
+// the control center use it to detect daemon support and to decide whether the
+// security question reset entry should be shown.
+func (u *User) HasSecretKey() (bool, *dbus.Error) {
+	logger.Debugf("[HasSecretKey] user=%s", u.UserName)
+	if u.uadpInterface == nil {
+		return false, nil
+	}
+	names, err := u.uadpInterface.ListName(0)
+	if err != nil {
+		logger.Warningf("[HasSecretKey] ListName failed: %v", err)
+		return false, dbusutil.ToError(err)
+	}
+	for _, name := range names {
+		if name == u.UserName {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (u *User) DeleteSecretKey(sender dbus.Sender) *dbus.Error {

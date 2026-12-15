@@ -111,5 +111,25 @@
 			<source>Set keyboard layout</source>
 			<translation>设置键盘布局</translation>
 		</message>
+		<message>
+			<location filename="org.deepin.dde.accounts.change-security-questions!message" line="0"/>
+			<source>Authentication is required to change security questions for password reset</source>
+			<translation>编辑重置密码设置需要认证</translation>
+		</message>
+		<message>
+			<location filename="org.deepin.dde.accounts.change-security-questions!description" line="0"/>
+			<source>Change security questions for password reset</source>
+			<translation>修改重置密码的安全问题</translation>
+		</message>
+		<message>
+			<location filename="org.deepin.dde.accounts.reset-password!message" line="0"/>
+			<source>Authentication is required to reset the password</source>
+			<translation>重置密码需要认证</translation>
+		</message>
+		<message>
+			<location filename="org.deepin.dde.accounts.reset-password!description" line="0"/>
+			<source>Reset user password</source>
+			<translation>重置用户密码</translation>
+		</message>
 	</context>
 </TS>
