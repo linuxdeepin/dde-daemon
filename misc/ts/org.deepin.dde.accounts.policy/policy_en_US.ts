@@ -111,5 +111,25 @@
 			<source>Set keyboard layout</source>
 			<translation>Set keyboard layout</translation>
 		</message>
+		<message>
+			<location filename="org.deepin.dde.accounts.change-security-questions!message" line="0"/>
+			<source>Authentication is required to change security questions for password reset</source>
+			<translation>Authentication is required to change security questions for password reset</translation>
+		</message>
+		<message>
+			<location filename="org.deepin.dde.accounts.change-security-questions!description" line="0"/>
+			<source>Change security questions for password reset</source>
+			<translation>Change security questions for password reset</translation>
+		</message>
+		<message>
+			<location filename="org.deepin.dde.accounts.reset-password!message" line="0"/>
+			<source>Authentication is required to reset the password</source>
+			<translation>Authentication is required to reset the password</translation>
+		</message>
+		<message>
+			<location filename="org.deepin.dde.accounts.reset-password!description" line="0"/>
+			<source>Reset user password</source>
+			<translation>Reset user password</translation>
+		</message>
 	</context>
 </TS>

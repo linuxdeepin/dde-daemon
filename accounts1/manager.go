@@ -62,6 +62,8 @@ const (
 	dsettingsAppID                 = "org.deepin.dde.daemon"
 	dsettingsAccountName           = "org.deepin.dde.daemon.account"
 	dsettingsIsTerminalLocked      = "isTerminalLocked"
+	dsettingsSqMaxRetries          = "sqMaxRetries"
+	dsettingsSqLockSecs            = "sqLockSecs"
 	gsSchemaDdeControlCenter       = "com.deepin.dde.control-center"
 	settingKeyAutoLoginVisable     = "auto-login-visable"
 	keyPasswordEncryptionAlgorithm = "passwordEncryptionAlgorithm"
@@ -690,6 +692,31 @@ func (m *Manager) getDConfigPasswdEncryptionAlgorithm() (string, error) {
 	return alg, nil
 }
 
+// getIntValueOfSqConfig reads an integer value from the accounts DConfig,
+// normalizing the float64/int64 representations. It falls back to def when the
+// key is missing or has an unexpected type.
+func (m *Manager) getIntValueOfSqConfig(key string, def int) int {
+	if m.dsAccount == nil {
+		return def
+	}
+
+	v, err := m.dsAccount.Value(0, key)
+	if err != nil {
+		logger.Warningf("[getIntValueOfSqConfig] read %s failed: %v", key, err)
+		return def
+	}
+
+	switch value := v.Value().(type) {
+	case float64:
+		return int(int64(value))
+	case int64:
+		return int(value)
+	default:
+		logger.Warningf("[getIntValueOfSqConfig] %s type is wrong: %T", key, v.Value())
+		return def
+	}
+}
+
 func (m *Manager) initAccountDSettings() {
 	m.cfgManager = configManager.NewConfigManager(m.sysSigLoop.Conn())
 
@@ -715,12 +742,29 @@ func (m *Manager) initAccountDSettings() {
 		m.IsTerminalLocked = data
 	}
 	users.PasswdAlgoDefault, _ = m.getDConfigPasswdEncryptionAlgorithm()
+
+	// Initialize the security question verification limits.
+	sqMaxRetries := m.getIntValueOfSqConfig(dsettingsSqMaxRetries, sqDefaultMaxRetries)
+	sqLockSecs := m.getIntValueOfSqConfig(dsettingsSqLockSecs, sqDefaultLockSecs)
+	SetSqLimitParams(sqMaxRetries, sqLockSecs)
+	logger.Infof("DConfig sqMaxRetries=%d sqLockSecs=%d", sqMaxRetries, sqLockSecs)
+
 	m.dsAccount.InitSignalExt(m.sysSigLoop, true)
 	m.dsAccount.ConnectValueChanged(func(key string) {
 		switch key {
 		case keyPasswordEncryptionAlgorithm:
 			users.PasswdAlgoDefault, _ = m.getDConfigPasswdEncryptionAlgorithm()
 			logger.Warning("password encrypt algo changed:", users.PasswdAlgoDefault)
+		case dsettingsSqMaxRetries:
+			sqMaxRetries := m.getIntValueOfSqConfig(dsettingsSqMaxRetries, sqDefaultMaxRetries)
+			sqLockSecs := m.getIntValueOfSqConfig(dsettingsSqLockSecs, sqDefaultLockSecs)
+			SetSqLimitParams(sqMaxRetries, sqLockSecs)
+			logger.Infof("DConfig sqMaxRetries changed: %d", sqMaxRetries)
+		case dsettingsSqLockSecs:
+			sqMaxRetries := m.getIntValueOfSqConfig(dsettingsSqMaxRetries, sqDefaultMaxRetries)
+			sqLockSecs := m.getIntValueOfSqConfig(dsettingsSqLockSecs, sqDefaultLockSecs)
+			SetSqLimitParams(sqMaxRetries, sqLockSecs)
+			logger.Infof("DConfig sqLockSecs changed: %d", sqLockSecs)
 		}
 	})
 
