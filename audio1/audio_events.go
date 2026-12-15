@@ -63,6 +63,10 @@ func (a *Audio) dispatchEvents(events []*pulse.Event) {
 
 func (a *Audio) handleEvent() {
 	for {
+		if len(a.eventChan) == cap(a.eventChan) {
+			logger.Warningf("event channel is full (capacity %d), events may have been dropped",
+				cap(a.eventChan))
+		}
 		select {
 		case event := <-a.eventChan:
 			tail := a.pollEvents()
@@ -80,6 +84,10 @@ func (a *Audio) handleEvent() {
 
 func (a *Audio) handleStateChanged() {
 	for {
+		if len(a.stateChan) == cap(a.stateChan) {
+			logger.Warningf("state channel is full (capacity %d), states may have been dropped",
+				cap(a.stateChan))
+		}
 		select {
 		case state := <-a.stateChan:
 			switch state {
