@@ -1,3 +1,9 @@
+dde-daemon (6.1.111.3) unstable; urgency=medium
+
+  * chore: rebuild for CVE-2026-56852
+
+ -- xujin <xujin@uniontech.com>  Wed, 16 Dec 2026 11:07:31 +0800
+
 dde-daemon (6.1.111.2) unstable; urgency=medium
 
   * fix(display): never disable physically connected monitors on config
