@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2022 UnionTech Software Technology Co., Ltd.
+// SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -9,7 +9,10 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"errors"
 )
+
+const aesKeySize = 16
 
 type AesContext struct {
 }
@@ -19,7 +22,7 @@ func NewAesContext() *AesContext {
 }
 
 func (ctx *AesContext) GenKey() []byte {
-	key := make([]byte, 16)
+	key := make([]byte, aesKeySize)
 	_, err := rand.Read(key)
 	if err != nil {
 		logger.Warning(err)
@@ -34,10 +37,23 @@ func (ctx *AesContext) Padding(src []byte, blockSize int) []byte {
 	return append(src, pad...)
 }
 
-func (ctx *AesContext) Unpadding(src []byte) []byte {
-	n := len(src)
-	unPadNum := int(src[n-1])
-	return src[:n-unPadNum]
+func (ctx *AesContext) Unpadding(src []byte) ([]byte, error) {
+	if len(src) == 0 {
+		return nil, errors.New("invalid padding: empty data")
+	}
+
+	unPadNum := int(src[len(src)-1])
+	if unPadNum == 0 || unPadNum > aes.BlockSize || unPadNum > len(src) {
+		return nil, errors.New("invalid padding length")
+	}
+
+	for _, b := range src[len(src)-unPadNum:] {
+		if int(b) != unPadNum {
+			return nil, errors.New("invalid padding bytes")
+		}
+	}
+
+	return src[:len(src)-unPadNum], nil
 }
 
 func (ctx *AesContext) Encrypt(src []byte, key []byte) ([]byte, error) {
@@ -56,8 +72,12 @@ func (ctx *AesContext) Decrypt(src []byte, key []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	if len(src) == 0 || len(src)%block.BlockSize() != 0 {
+		return nil, errors.New("invalid ciphertext length")
+	}
+
 	blockMode := cipher.NewCBCDecrypter(block, key)
 	blockMode.CryptBlocks(src, src)
-	src = ctx.Unpadding(src)
-	return src, nil
+	return ctx.Unpadding(src)
 }

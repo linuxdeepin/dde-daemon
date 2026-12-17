@@ -6,6 +6,8 @@ package uadp
 
 import (
 	"errors"
+	"fmt"
+	"os"
 
 	dbus "github.com/godbus/dbus/v5"
 	polkit "github.com/linuxdeepin/go-dbus-factory/system/org.freedesktop.policykit1"
@@ -49,7 +51,7 @@ type Manager struct {
 	dm     *DataManager
 }
 
-func newManager(service *dbusutil.Service) *Manager {
+func newManager(service *dbusutil.Service) (*Manager, error) {
 	logger.Debugf("newManager")
 	m := &Manager{
 		service: service,
@@ -64,8 +66,48 @@ func newManager(service *dbusutil.Service) *Manager {
 	}
 
 	m.dm.Load(uadpDataMap)
+	if err := m.migrateLegacyKeys(uadpDataMap); err != nil {
+		return nil, err
+	}
 
-	return m
+	return m, nil
+}
+
+// migrateLegacyKeys 处理旧版本无 TPM 回退写入的明文 AES 密钥：
+// TPM 可用时重新封装，否则删除条目，避免明文密钥继续留在磁盘上。
+func (m *Manager) migrateLegacyKeys(dataFile string) error {
+	changed := false
+	for process, entries := range m.dm.Data {
+		for name, entry := range entries {
+			if len(entry.AesKey) != aesKeySize {
+				continue
+			}
+
+			encryptedKey := m.ctx.Encrypt(entry.AesKey)
+			if len(encryptedKey) == 0 {
+				logger.Warningf("removing legacy plaintext data key for %q %q: TPM unavailable", process, name)
+				if len(entry.File) != 0 {
+					if err := os.Remove(entry.File); err != nil && !os.IsNotExist(err) {
+						logger.Warning(err)
+					}
+				}
+				delete(entries, name)
+			} else {
+				entry.AesKey = encryptedKey
+				entries[name] = entry
+				logger.Debugf("re-encrypted legacy data key for %q %q", process, name)
+			}
+			changed = true
+		}
+	}
+
+	if changed {
+		if err := m.dm.Save(dataFile); err != nil {
+			logger.Warning(err)
+			return fmt.Errorf("save migrated uadp data: %w", err)
+		}
+	}
+	return nil
 }
 
 func (*Manager) GetInterfaceName() string {
@@ -114,13 +156,17 @@ func (m *Manager) Set(sender dbus.Sender, name string, data []byte) *dbus.Error 
 	}
 
 	aesKey := m.aesCtx.GenKey()
+	encryptedKey := m.ctx.Encrypt(aesKey)
+	if len(encryptedKey) == 0 {
+		err = errors.New("TPM is not available, refuse to store plaintext data key")
+		logger.Warning(err)
+		return dbusutil.ToError(err)
+	}
+
 	encryptedData, err := m.aesCtx.Encrypt(data, aesKey)
 	if err != nil {
 		logger.Warning(err)
-	}
-	encryptedKey := m.ctx.Encrypt(aesKey)
-	if len(encryptedKey) == 0 {
-		encryptedKey = aesKey
+		return dbusutil.ToError(err)
 	}
 
 	err = m.dm.SetData(uadpDataDir, exec, name, encryptedKey, encryptedData)
@@ -154,15 +200,23 @@ func (m *Manager) Get(sender dbus.Sender, name string) ([]byte, *dbus.Error) {
 	key, data, err := m.dm.GetData(exec, name)
 	if err != nil {
 		logger.Warning(err)
+		return []byte{}, dbusutil.ToError(err)
 	}
 
 	decryptedKey := m.ctx.Decrypt(key)
 	if len(decryptedKey) == 0 {
-		decryptedKey = key
+		err = errors.New("failed to decrypt data key with TPM")
+		logger.Warning(err)
+		return []byte{}, dbusutil.ToError(err)
 	}
-	decryptedData, _ := m.aesCtx.Decrypt(data, decryptedKey)
 
-	return decryptedData, dbusutil.ToError(err)
+	decryptedData, err := m.aesCtx.Decrypt(data, decryptedKey)
+	if err != nil {
+		logger.Warning(err)
+		return []byte{}, dbusutil.ToError(err)
+	}
+
+	return decryptedData, nil
 }
 
 func (m *Manager) Delete(sender dbus.Sender, name string) *dbus.Error {

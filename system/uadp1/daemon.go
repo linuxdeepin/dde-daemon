@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2018 - 2022 UnionTech Software Technology Co., Ltd.
+// SPDX-FileCopyrightText: 2018 - 2026 UnionTech Software Technology Co., Ltd.
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -46,7 +46,10 @@ func (d *Daemon) GetDependencies() []string {
 func (d *Daemon) Start() (err error) {
 	logger.Debug("start")
 	service := loader.GetService()
-	d.manager = newManager(service)
+	d.manager, err = newManager(service)
+	if err != nil {
+		return err
+	}
 
 	err = service.Export(dbusPath, d.manager)
 	if err != nil {
