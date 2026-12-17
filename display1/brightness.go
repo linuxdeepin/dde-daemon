@@ -17,6 +17,7 @@ import (
 
 	"github.com/linuxdeepin/dde-daemon/display1/brightness"
 	"github.com/linuxdeepin/dde-daemon/display1/utils"
+	"github.com/linuxdeepin/go-x11-client/ext/randr"
 )
 
 type InvalidOutputNameError struct {
@@ -387,10 +388,39 @@ func (m *Manager) getSetterConfig() int {
 	return int(v.Value().(int64))
 }
 
+// isBuiltinMonitor 判断某个输出是否为内置屏（笔记本/AIO 自带面板）。
+//
+// 优先读取 RandR 的 ConnectorType 属性（驱动给出的物理连接器类型，如 Panel/eDP/LVDS/DSI），
+// 它与输出名、输出 ID 都无关，能正确处理 NVIDIA 把 eDP 内屏命名成 "DP-N" 的情况
+// （参考 GNOME 2019 年的 commit "Use connector_type from mutter to fix detection of
+// builtin display on NVIDIA"）。
+//
+// 若驱动没有暴露该属性（旧驱动/虚拟机/被禁用），则回退到旧的按名字猜测逻辑
+// （源自 gnome-desktop 的 _gnome_rr_output_name_is_builtin_display）。
+func (m *Manager) isBuiltinMonitor(name string) bool {
+	if m.mm != nil {
+		if mon := m.getConnectedMonitors().GetByName(name); mon != nil {
+			connectorType, err := m.mm.getOutputConnectorType(randr.Output(mon.ID))
+			if err == nil && connectorType != "" {
+				switch strings.ToLower(connectorType) {
+				case "panel", "edp", "lvds", "dsi":
+					return true
+				case "hdmi", "displayport", "vga", "dvi", "dvi-i", "dvi-d", "dvi-a",
+					"composite", "s-video", "svideo", "tv":
+					return false
+				}
+			}
+		}
+	}
+	return isBuiltinMonitorByName(name)
+}
+
+// isBuiltinMonitorByName 是旧的名字前缀判定，作为读不到 ConnectorType 时的回退。
+//
 // see also: gnome-desktop/libgnome-desktop/gnome-rr.c
 //
 //	'_gnome_rr_output_name_is_builtin_display'
-func (m *Manager) isBuiltinMonitor(name string) bool {
+func isBuiltinMonitorByName(name string) bool {
 	name = strings.ToLower(name)
 	switch {
 	case strings.HasPrefix(name, "vga"):
