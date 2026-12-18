@@ -49,6 +49,8 @@ type Manager struct {
 	sigLoop *dbusutil.SignalLoop
 	// all rfkill module config
 	config *Config
+
+	wifiChange wifiChangeTracker
 }
 
 // NewManager create manager
@@ -97,7 +99,7 @@ func (mgr *Manager) Enable(sender dbus.Sender, enableAirplaneMode bool) *dbus.Er
 	}
 
 	// try to block
-	err := mgr.block(rfkillTypeAll, enableAirplaneMode)
+	err := mgr.blockWithSource(rfkillTypeAll, enableAirplaneMode, WifiChangeSourceAirplane)
 	if err != nil {
 		logger.Warningf("block all radio failed, err: %v", err)
 		return dbusutil.ToError(err)
@@ -114,7 +116,7 @@ func (mgr *Manager) EnableWifi(sender dbus.Sender, enableAirplaneMode bool) *dbu
 	}
 
 	// try to block
-	err := mgr.block(rfkillTypeWifi, enableAirplaneMode)
+	err := mgr.blockWithSource(rfkillTypeWifi, enableAirplaneMode, WifiChangeSourceUser)
 	if err != nil {
 		logger.Warningf("block wifi radio failed, err: %v", err)
 		return dbusutil.ToError(err)
@@ -155,6 +157,16 @@ func (mgr *Manager) init() error {
 	mgr.initBTRfkillDevice()
 	// recover
 	mgr.recover()
+	if mgr.hasNmWirelessDevices {
+		if wirelessEnabled, err := mgr.nmManager.WirelessEnabled().Get(0); err != nil {
+			logger.Warning(err)
+			mgr.wifiChange.clear()
+		} else {
+			mgr.wifiChange.reset(wirelessEnabled)
+		}
+	} else {
+		mgr.wifiChange.clear()
+	}
 	// use goroutine to monitor rfkill event
 	go mgr.listenRfkill()
 	mgr.listenWirelessEnabled()
@@ -200,14 +212,23 @@ func (mgr *Manager) recover() {
 
 // block use rfkill to block wifi
 func (mgr *Manager) block(typ rfkillType, enableAirplaneMode bool) error {
+	return mgr.blockWithSource(typ, enableAirplaneMode, WifiChangeSourceUser)
+}
+
+func (mgr *Manager) blockWithSource(typ rfkillType, enableAirplaneMode bool, source string) error {
 	state := rfkillStateUnblock
 	if enableAirplaneMode {
 		state = rfkillStateBlock
 	}
 	if typ < 2 { // 无线网卡飞行模式通过NM管控
 		if mgr.hasNmWirelessDevices {
-			err := mgr.nmManager.WirelessEnabled().Set(0, !enableAirplaneMode)
+			targetWirelessEnabled := !enableAirplaneMode
+			seq, tracked := mgr.wifiChange.request(targetWirelessEnabled, source)
+			err := mgr.nmManager.WirelessEnabled().Set(0, targetWirelessEnabled)
 			if err != nil {
+				if tracked {
+					mgr.wifiChange.cancel(seq)
+				}
 				logger.Warning(err)
 			}
 		}
@@ -226,7 +247,12 @@ func (mgr *Manager) listenWirelessEnabled() {
 			logger.Warning(err)
 		}
 		wifiAirplaneMode := !wifiEnable || !hardEnable
-		mgr.setPropWifiEnabled(wifiAirplaneMode)
+		source := mgr.wifiChange.consume(wifiEnable)
+		if mgr.setPropWifiEnabled(wifiAirplaneMode) {
+			if err := mgr.service.Emit(mgr, signalWifiEnabledChanged, wifiAirplaneMode, source); err != nil {
+				logger.Warning(err)
+			}
+		}
 		mgr.config.SetBlocked(rfkillTypeWifi, !wifiEnable) // 无法判断wifi是否为soft block
 		mgr.btDevicesMu.RLock()
 		defer mgr.btDevicesMu.RUnlock()
