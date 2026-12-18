@@ -6,6 +6,7 @@ package trayicon
 
 import (
 	"os"
+	"strings"
 
 	"github.com/godbus/dbus/v5"
 	"github.com/linuxdeepin/dde-daemon/common/dconfig"
@@ -67,6 +68,24 @@ func shouldRegisterTraySelectionManager(scope string) bool {
 	}
 }
 
+// isDeepinSession reports whether the current session is a DDE session.
+// dde-session-daemon can be D-Bus activated inside other desktops (for
+// example by a Deepin application running under MATE or KDE), and there it
+// must not take over the tray from that desktop's panel. An unset
+// XDG_CURRENT_DESKTOP keeps the old behaviour.
+func isDeepinSession() bool {
+	desktops := os.Getenv("XDG_CURRENT_DESKTOP")
+	if desktops == "" {
+		return true
+	}
+	for _, desktop := range strings.Split(desktops, ":") {
+		if strings.EqualFold(desktop, "DDE") || strings.EqualFold(desktop, "Deepin") {
+			return true
+		}
+	}
+	return false
+}
+
 func getTraySelectionManagerScope() string {
 	trayIconDConfig, err := dconfig.NewDConfig(dconfigAppID, dconfigTrayIconID, "")
 	if err != nil {
@@ -84,6 +103,12 @@ func getTraySelectionManagerScope() string {
 }
 
 func (d *Daemon) Start() error {
+	if !isDeepinSession() {
+		logger.Infof("not a DDE session (XDG_CURRENT_DESKTOP=%q), leaving the tray to the running desktop",
+			os.Getenv("XDG_CURRENT_DESKTOP"))
+		return nil
+	}
+
 	var err error
 	service := loader.GetService()
 	sessionBus, err := dbus.SessionBus()
