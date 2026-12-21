@@ -87,7 +87,7 @@ msgstr ""
 #: ../../bluetooth1/obex_agent.go:609 ../../bluetooth1/utils_notify.go:77
 #: ../../bluetooth1/utils_notify.go:143
 msgid "dde-control-center"
-msgstr ""
+msgstr "dde-control-center"
 
 #: ../../audio1/audio_events.go:713
 #, c-format

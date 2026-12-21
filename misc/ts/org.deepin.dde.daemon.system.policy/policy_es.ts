@@ -21,5 +21,25 @@
 			<source>Disable system read-only protection</source>
 			<translation>Deshabilitar protección de solo lectura del sistema</translation>
 		</message>
+		<message>
+			<location filename="org.deepin.dde.daemon.set-plymouth-theme!message" line="0"/>
+			<source>Authentication is required to change the boot theme</source>
+			<translation>Se requiere autenticación para cambiar el tema de arranque.</translation>
+		</message>
+		<message>
+			<location filename="org.deepin.dde.daemon.set-plymouth-theme!description" line="0"/>
+			<source>Set the plymouth boot theme</source>
+			<translation>Establecer el tema de arranque de Plymouth</translation>
+		</message>
+		<message>
+			<location filename="org.deepin.dde.daemon.scale-plymouth!message" line="0"/>
+			<source>Authentication is required to scale the boot theme</source>
+			<translation>Se requiere autenticación para escalar el tema de arranque.</translation>
+		</message>
+		<message>
+			<location filename="org.deepin.dde.daemon.scale-plymouth!description" line="0"/>
+			<source>Scale the plymouth boot theme</source>
+			<translation>Ajustar la escala del tema de arranque Plymouth</translation>
+		</message>
 	</context>
 </TS>
