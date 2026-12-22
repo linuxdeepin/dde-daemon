@@ -1,3 +1,9 @@
+dde-daemon (6.2.4) unstable; urgency=medium
+
+  * fix(audio1): register events before refresh
+
+ -- Fangxun Zhao <zhaofangxun@uniontech.com>  Tue, 22 Dec 2026 19:29:04 +0800
+
 dde-daemon (6.2.3) unstable; urgency=medium
 
   * fix(inputdevices): set Treeland layout via Wayland
