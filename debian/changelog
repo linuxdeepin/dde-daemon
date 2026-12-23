@@ -1,3 +1,10 @@
+dde-daemon (6.3.1deepin1) unstable; urgency=medium
+
+  * fix(daemon): clear VT console and fbdev on PrepareForShutdown to prevent
+    old screen content from flashing during shutdown (PMS BUG-362077)
+
+ -- wangxinpeng <wangxinpeng@uniontech.com>  Tue, 23 Dec 2026 15:20:00 +0800
+
 dde-daemon (6.3.1) unstable; urgency=medium
 
   * fix(audio1): register events before refresh

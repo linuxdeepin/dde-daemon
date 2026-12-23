@@ -152,6 +152,10 @@ func main() {
 	if err != nil {
 		logger.Warning(err)
 	}
+	err = _daemon.forwardPrepareForShutdownSignal(service)
+	if err != nil {
+		logger.Warning(err)
+	}
 	service.Wait()
 }
 
