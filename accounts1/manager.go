@@ -62,6 +62,7 @@ const (
 	dsettingsAppID                 = "org.deepin.dde.daemon"
 	dsettingsAccountName           = "org.deepin.dde.daemon.account"
 	dsettingsIsTerminalLocked      = "isTerminalLocked"
+	dsettingsFaceAutoUnlockDefault = "faceAutoUnlockDefault"
 	dsettingsSqMaxRetries          = "sqMaxRetries"
 	dsettingsSqLockSecs            = "sqLockSecs"
 	gsSchemaDdeControlCenter       = "com.deepin.dde.control-center"
@@ -87,6 +88,8 @@ type Manager struct {
 	watcher    *dutils.WatchProxy
 	usersMap   map[string]*User
 	usersMapMu sync.Mutex
+
+	faceAutoUnlockDefault bool // guarded by usersMapMu
 
 	enablePasswdChangedHandler   bool
 	enablePasswdChangedHandlerMu sync.Mutex
@@ -385,6 +388,7 @@ func (m *Manager) exportUsers() {
 	m.usersMapMu.Lock()
 
 	for _, u := range m.usersMap {
+		u.applyFaceAutoUnlockDefault(m.faceAutoUnlockDefault, false)
 		err := m.service.Export(dbus.ObjectPath(userDBusPathPrefix+u.Uid), u)
 		if err != nil {
 			logger.Errorf("failed to export user %q: %v",
@@ -488,6 +492,7 @@ func (m *Manager) exportUserByUid(uId string) error {
 
 	ch := m.userAddedChanMap[u.UserName]
 
+	u.applyFaceAutoUnlockDefault(m.faceAutoUnlockDefault, false)
 	err = m.service.Export(dbus.ObjectPath(userPath), u)
 	logger.Debugf("export user %q err: %v", userPath, err)
 
@@ -717,6 +722,32 @@ func (m *Manager) getIntValueOfSqConfig(key string, def int) int {
 	}
 }
 
+func (m *Manager) readFaceAutoUnlockDefault() bool {
+	if m.dsAccount == nil {
+		return false
+	}
+	value, err := m.dsAccount.Value(0, dsettingsFaceAutoUnlockDefault)
+	if err != nil {
+		return false
+	}
+	enabled, ok := value.Value().(bool)
+	return ok && enabled
+}
+
+func (m *Manager) applyFaceAutoUnlockDefault(enabled bool) {
+	m.usersMapMu.Lock()
+	m.faceAutoUnlockDefault = enabled
+	users := make([]*User, 0, len(m.usersMap))
+	for _, u := range m.usersMap {
+		users = append(users, u)
+	}
+	m.usersMapMu.Unlock()
+
+	for _, u := range users {
+		u.applyFaceAutoUnlockDefault(enabled, true)
+	}
+}
+
 func (m *Manager) initAccountDSettings() {
 	m.cfgManager = configManager.NewConfigManager(m.sysSigLoop.Conn())
 
@@ -732,6 +763,7 @@ func (m *Manager) initAccountDSettings() {
 		return
 	}
 
+	m.faceAutoUnlockDefault = m.readFaceAutoUnlockDefault()
 	v, err := m.dsAccount.Value(0, dsettingsIsTerminalLocked)
 	if err != nil {
 		logger.Warning(err)
@@ -752,6 +784,8 @@ func (m *Manager) initAccountDSettings() {
 	m.dsAccount.InitSignalExt(m.sysSigLoop, true)
 	m.dsAccount.ConnectValueChanged(func(key string) {
 		switch key {
+		case dsettingsFaceAutoUnlockDefault:
+			m.applyFaceAutoUnlockDefault(m.readFaceAutoUnlockDefault())
 		case keyPasswordEncryptionAlgorithm:
 			users.PasswdAlgoDefault, _ = m.getDConfigPasswdEncryptionAlgorithm()
 			logger.Warning("password encrypt algo changed:", users.PasswdAlgoDefault)

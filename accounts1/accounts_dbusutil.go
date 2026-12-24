@@ -184,6 +184,19 @@ func (v *User) emitPropChangedPasswordHint(value string) error {
 	return v.service.EmitPropertyChanged(v, "PasswordHint", value)
 }
 
+func (v *User) setPropFaceAutoUnlock(value bool) (changed bool) {
+	if v.FaceAutoUnlock != value {
+		v.FaceAutoUnlock = value
+		v.emitPropChangedFaceAutoUnlock(value)
+		return true
+	}
+	return false
+}
+
+func (v *User) emitPropChangedFaceAutoUnlock(value bool) error {
+	return v.service.EmitPropertyChanged(v, "FaceAutoUnlock", value)
+}
+
 func (v *User) setPropUse24HourFormat(value bool) (changed bool) {
 	if v.Use24HourFormat != value {
 		v.Use24HourFormat = value

@@ -48,6 +48,7 @@ const (
 	confKeyDesktopBackgrounds = "DesktopBackgrounds"
 	confKeyGreeterBackground  = "GreeterBackground"
 	confKeyHistoryLayout      = "HistoryLayout"
+	confKeyFaceAutoUnlock     = "FaceAutoUnlock"
 	confKeyUse24HourFormat    = "Use24HourFormat"
 	confKeyWechatAuthEnabled  = "WechatAuthEnabled"
 	confKeyUUID               = "UUID"
@@ -133,6 +134,7 @@ type User struct {
 	Layout          string
 	IconFile        string
 	PasswordHint    string
+	FaceAutoUnlock  bool
 	Use24HourFormat bool
 	WeekdayFormat   int32
 	ShortDateFormat int32
@@ -141,7 +143,8 @@ type User struct {
 	LongTimeFormat  int32
 	WeekBegins      int32
 
-	customIcon string
+	faceAutoUnlockConfigured bool
+	customIcon               string
 	// dbusutil-gen: equal=nil
 	DesktopBackgrounds []string
 	// dbusutil-gen: equal=isStrvEqual
@@ -733,6 +736,34 @@ func isOldCustomIcon(u *User) bool {
 	return false
 }
 
+func (u *User) loadFaceAutoUnlock(kf *glib.KeyFile) {
+	enabled, err := kf.GetBoolean(confGroupUser, confKeyFaceAutoUnlock)
+	var keyErr glib.GError
+	if errors.As(err, &keyErr) && keyErr.Domain == glib.KeyFileErrorQuark() &&
+		(keyErr.Code == int32(glib.KeyFileErrorKeyNotFound) || keyErr.Code == int32(glib.KeyFileErrorGroupNotFound)) {
+		return
+	}
+
+	// Invalid stored values must not inherit an enabled default.
+	u.PropsMu.Lock()
+	defer u.PropsMu.Unlock()
+	u.faceAutoUnlockConfigured = true
+	u.FaceAutoUnlock = err == nil && enabled
+}
+
+func (u *User) applyFaceAutoUnlockDefault(enabled, notify bool) {
+	u.PropsMu.Lock()
+	defer u.PropsMu.Unlock()
+	if u.faceAutoUnlockConfigured || u.FaceAutoUnlock == enabled {
+		return
+	}
+	if notify {
+		u.setPropFaceAutoUnlock(enabled)
+	} else {
+		u.FaceAutoUnlock = enabled
+	}
+}
+
 // 从配置文件中加载用户的配置信息
 func loadUserConfigInfo(u *User) {
 	var err error
@@ -847,6 +878,8 @@ func loadUserConfigInfo(u *User) {
 		u.HistoryLayout = append(u.HistoryLayout, u.Layout)
 		isSave = true
 	}
+
+	u.loadFaceAutoUnlock(kf)
 
 	u.Use24HourFormat, err = kf.GetBoolean(confGroupUser, confKeyUse24HourFormat)
 	if err != nil {
