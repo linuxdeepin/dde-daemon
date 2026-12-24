@@ -2,6 +2,17 @@
   "magic": "dsg.config.meta",
   "version": "1.0",
   "contents": {
+    "faceAutoUnlockDefault": {
+      "value": false,
+      "serial": 0,
+      "flags": ["global"],
+      "name": "Default face auto unlock setting",
+      "name[zh_CN]": "人脸自动解锁默认状态",
+      "description": "Use automatic confirmation after face recognition for accounts without a saved preference.",
+      "description[zh_CN]": "未主动设置的账户跟随此默认值，已保存的个人设置不受影响。",
+      "permissions": "readwrite",
+      "visibility": "private"
+    },
     "isTerminalLocked": {
       "value": false,
       "serial": 0,

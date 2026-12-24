@@ -765,6 +765,24 @@ func (u *User) SetHistoryLayout(sender dbus.Sender, list []string) *dbus.Error {
 	return nil
 }
 
+func (u *User) SetFaceAutoUnlock(sender dbus.Sender, value bool) *dbus.Error {
+	if err := u.checkAuth(sender, true, ""); err != nil {
+		return dbusutil.ToError(err)
+	}
+
+	u.PropsMu.Lock()
+	defer u.PropsMu.Unlock()
+	if u.faceAutoUnlockConfigured && u.FaceAutoUnlock == value {
+		return nil
+	}
+	if err := u.writeUserConfigWithChange(confKeyFaceAutoUnlock, value); err != nil {
+		return dbusutil.ToError(err)
+	}
+	u.faceAutoUnlockConfigured = true
+	u.setPropFaceAutoUnlock(value)
+	return nil
+}
+
 func (u *User) SetUse24HourFormat(sender dbus.Sender, value bool) *dbus.Error {
 	err := u.checkAuth(sender, true, "")
 	if err != nil {

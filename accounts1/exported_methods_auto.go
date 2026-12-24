@@ -184,6 +184,11 @@ func (v *User) GetExportedMethods() dbusutil.ExportedMethods {
 			InArgs: []string{"val"},
 		},
 		{
+			Name:   "SetFaceAutoUnlock",
+			Fn:     v.SetFaceAutoUnlock,
+			InArgs: []string{"value"},
+		},
+		{
 			Name:   "SetFullName",
 			Fn:     v.SetFullName,
 			InArgs: []string{"name"},
