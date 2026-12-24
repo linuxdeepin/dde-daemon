@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2018 - 2022 UnionTech Software Technology Co., Ltd.
+// SPDX-FileCopyrightText: 2018-2026 UnionTech Software Technology Co., Ltd.
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -49,4 +49,41 @@ func Test_isStrvEqual(t *testing.T) {
 	assert.Equal(t, isStrvEqual(str, str1), true)
 	assert.Equal(t, isStrvEqual(str, str2), false)
 
+}
+
+func TestGetBlueZSourcePorts(t *testing.T) {
+	ports := pulse.CardPortInfos{
+		{
+			PortInfo:  pulse.PortInfo{Name: "headset-input", Description: "headset mic", Available: pulse.AvailableTypeYes},
+			Direction: pulse.DirectionSource,
+			Profiles:  pulse.ProfileInfos2{{Name: "headset-head-unit", Available: 1}},
+		},
+		{
+			PortInfo:  pulse.PortInfo{Name: "headset-output", Description: "headset output", Available: pulse.AvailableTypeYes},
+			Direction: pulse.DirectionSink,
+			Profiles:  pulse.ProfileInfos2{{Name: "a2dp-sink", Available: 1}},
+		},
+	}
+	a := &Audio{cards: CardList{&Card{
+		Id:            89,
+		Name:          "OnePlus Buds Ace",
+		ActiveProfile: &Profile{Name: "headset-head-unit"},
+		Ports:         ports,
+	}}}
+
+	gotPorts, gotActive := a.getBlueZSourcePorts("bluez_input.08:12:87:15:56:3B", 89)
+	assert.Equal(t, []Port{{Name: "headset-input", Description: "headset mic", Available: 2}}, gotPorts)
+	assert.Equal(t, Port{Name: "headset-input", Description: "headset mic", Available: 2}, gotActive)
+
+	// An A2DP profile does not expose an input route.
+	a.cards[0].ActiveProfile = &Profile{Name: "a2dp-sink"}
+	gotPorts, gotActive = a.getBlueZSourcePorts("bluez_input.08:12:87:15:56:3B", 89)
+	assert.Empty(t, gotPorts)
+	assert.Equal(t, Port{}, gotActive)
+
+	// Monitor sources must not receive the card input port.
+	a.cards[0].ActiveProfile = &Profile{Name: "headset-head-unit"}
+	gotPorts, gotActive = a.getBlueZSourcePorts("bluez_output.08:12:87:15:56:3B.monitor", 89)
+	assert.Empty(t, gotPorts)
+	assert.Equal(t, Port{}, gotActive)
 }
