@@ -320,6 +320,7 @@ func (a *Audio) handleCardEvent(eventType int, idx uint32) {
 		logger.Debug("refresh card...")
 		GetPriorityManager().refreshPorts(a.cards)
 		GetPriorityManager().Save()
+		a.refreshBlueZSourcePorts(idx)
 		if a.checkCardIsReady(idx) {
 			a.switchPortAfterCardReady(idx)
 		}
