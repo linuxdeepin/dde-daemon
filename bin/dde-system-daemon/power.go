@@ -42,6 +42,24 @@ func (d *Daemon) forwardPrepareForSleepSignal(service *dbusutil.Service) error {
 	return nil
 }
 
+
+func (d *Daemon) forwardPrepareForShutdownSignal(service *dbusutil.Service) error {
+	d.loginManager.InitSignalExt(d.systemSigLoop, true)
+
+	_, err := d.loginManager.ConnectPrepareForShutdown(func(active bool) {
+		logger.Info("login1 PrepareForShutdown", active)
+		// signal `PrepareForShutdown` true -> shutdown/reboot is starting
+		if active {
+			clearScreenForShutdown()
+		}
+	})
+	if err != nil {
+		logger.Warning("failed to ConnectPrepareForShutdown")
+		return err
+	}
+	return nil
+}
+
 func (d *Daemon) SetAllowCaller(sender dbus.Sender, uniqueName string) *dbus.Error {
 	return dbusutil.ToError(d.allowCallers.AddCaller(securityloader.DaemonScope, sender, uniqueName))
 }

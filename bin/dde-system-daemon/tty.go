@@ -7,6 +7,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +19,79 @@ import (
 )
 
 const clearData = "\033\143\n"
+
+// shutdownClearData clears the VT screen, moves cursor to home position,
+// and clears the scrollback buffer. Used during shutdown to prevent
+// old console content from being scanned out by fbcon.
+const shutdownClearData = "\033[2J\033[H\033[3J"
+
+// clearScreenForShutdown clears all VT console buffers and fbdev memory
+// to prevent old screen content from flashing during shutdown.
+// When Xorg exits, KDSETMODE KD_TEXT triggers kernel fbcon reactivation
+// which scans out stale pixels from the GEM buffer; clearing both vc
+// buffers (/dev/tty*) and fbdev (/dev/fb*) ensures no old content remains.
+func clearScreenForShutdown() {
+	logger.Info("clearing screen for shutdown")
+
+	// Clear all VT console buffers (tty1..tty63)
+	for i := 1; i <= 63; i++ {
+		ttyPath := fmt.Sprintf("/dev/tty%d", i)
+		clearTtyDevice(ttyPath)
+	}
+
+	// Clear fbdev GEM memory
+	fbPaths, err := filepath.Glob("/dev/fb*")
+	if err != nil {
+		logger.Warning("failed to glob /dev/fb*:", err)
+	} else {
+		for _, fbPath := range fbPaths {
+			clearFbDevice(fbPath)
+		}
+	}
+}
+
+// clearTtyDevice writes the clear escape sequence to the specified TTY device.
+func clearTtyDevice(path string) {
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+	_, err = f.WriteString(shutdownClearData)
+	if err != nil {
+		logger.Warningf("failed to clear %s: %v", path, err)
+	}
+}
+
+// clearFbDevice writes zeros to the framebuffer device to clear stale
+// pixel data from the GEM buffer. ENOSPC at the end is expected when
+// the device buffer is full.
+func clearFbDevice(path string) {
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		logger.Warningf("failed to open %s: %v", path, err)
+		return
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+
+	zero, err := os.Open("/dev/zero")
+	if err != nil {
+		logger.Warning("failed to open /dev/zero:", err)
+		return
+	}
+	defer func() {
+		_ = zero.Close()
+	}()
+
+	// io.Copy will stop when the framebuffer device returns an error
+	// (typically ENOSPC when the buffer is full), which is expected.
+	_, _ = io.Copy(f, zero)
+}
+
 const polkitActionSystemAdministration = "org.deepin.dde.daemon.system-administration"
 
 func (*Daemon) ClearTtys() *dbus.Error {
