@@ -5,11 +5,14 @@
 package audio
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	dbus "github.com/godbus/dbus/v5"
 	notifications "github.com/linuxdeepin/go-dbus-factory/session/org.freedesktop.notifications"
@@ -19,13 +22,13 @@ import (
 )
 
 // 一次性读出所有事件
-func (a *Audio) pollEvents() []*pulse.Event {
+func pollEvents(eventChan <-chan *pulse.Event) []*pulse.Event {
 	events := make([]*pulse.Event, 0)
 
 FOR:
 	for {
 		select {
-		case event := <-a.eventChan:
+		case event := <-eventChan:
 			events = append(events, event)
 		default:
 			logger.Debugf("poll %d events", len(events))
@@ -61,22 +64,81 @@ func (a *Audio) dispatchEvents(events []*pulse.Event) {
 	logger.Debug("dispatch events done")
 }
 
-func (a *Audio) handleEvent() {
+func (a *Audio) handleEvent(eventChan <-chan *pulse.Event, quit <-chan struct{}) {
+	var sinkRetryTicker *time.Ticker
+	var sinkRetry <-chan time.Time
+	defer func() {
+		if sinkRetryTicker != nil {
+			sinkRetryTicker.Stop()
+		}
+	}()
+
 	for {
-		if len(a.eventChan) == cap(a.eventChan) {
+		a.PropsMu.RLock()
+		missingDefaultSink := a.DefaultSink == "/"
+		a.PropsMu.RUnlock()
+		if missingDefaultSink && sinkRetryTicker == nil {
+			sinkRetryTicker = time.NewTicker(time.Second)
+			sinkRetry = sinkRetryTicker.C
+		} else if !missingDefaultSink && sinkRetryTicker != nil {
+			sinkRetryTicker.Stop()
+			sinkRetryTicker = nil
+			sinkRetry = nil
+		}
+
+		if len(eventChan) == cap(eventChan) {
 			logger.Warningf("event channel is full (capacity %d), events may have been dropped",
-				cap(a.eventChan))
+				cap(eventChan))
 		}
 		select {
-		case event := <-a.eventChan:
-			tail := a.pollEvents()
+		case event := <-eventChan:
+			tail := pollEvents(eventChan)
 			events := make([]*pulse.Event, 0, 1+len(tail))
 			events = append(events, event)
 			events = append(events, tail...)
 			a.dispatchEvents(events)
 
-		case <-a.quit:
+		case <-sinkRetry:
+			a.retryDefaultSink(quit)
+
+		case <-quit:
 			logger.Debug("handleEvent return")
+			return
+		}
+	}
+}
+
+func (a *Audio) retryDefaultSink(quit <-chan struct{}) {
+	// The in-process Pulse query can wait indefinitely if the connection is
+	// lost before the reply. Bound the retry so it cannot stall event handling.
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, "pactl", "get-default-sink").Output()
+	if err != nil {
+		return
+	}
+	name := strings.TrimSpace(string(output))
+	if name == "" || name == dndVirtualSinkName || !isPhysicalDevice(name) {
+		return
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	select {
+	case <-quit:
+		return
+	default:
+	}
+
+	a.PropsMu.Lock()
+	defer a.PropsMu.Unlock()
+	if a.DefaultSink != "/" {
+		return
+	}
+	for _, sink := range a.sinks {
+		if sink.Name == name {
+			a.defaultSink = sink
+			a.setPropDefaultSink(sink.getPath())
 			return
 		}
 	}
@@ -470,7 +532,9 @@ func (a *Audio) handleSinkRemoved(idx uint32) {
 	a.updatePropSinks()
 	if a.defaultSink != nil && a.defaultSink.index == idx {
 		logger.Debugf("set default sink to / because of sink removed")
+		a.PropsMu.Lock()
 		a.setPropDefaultSink("/")
+		a.PropsMu.Unlock()
 		a.defaultSink = nil
 	} else {
 		return
