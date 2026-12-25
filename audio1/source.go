@@ -262,6 +262,48 @@ func (s *Source) GetMeter() (meter dbus.ObjectPath, busErr *dbus.Error) {
 	return meterPath, nil
 }
 
+// syncBlueZPorts refreshes the synthetic ports of a Bluetooth loopback source
+// after the card's active profile changes.
+func (s *Source) syncBlueZPorts(cardId uint32) (portChanged bool) {
+	s.PropsMu.Lock()
+	if s.Card != cardId || !isBluezSource(s.Name) {
+		s.PropsMu.Unlock()
+		return false
+	}
+
+	newPorts, newActivePort := s.audio.getBlueZSourcePorts(s.Name, s.Card)
+	if len(newPorts) == 0 {
+		// The card no longer exposes an input route for this source.
+		if len(s.Ports) > 0 || s.ActivePort.Name != "" {
+			portChanged = true
+			s.setPropPorts(nil)
+			s.setPropActivePort(Port{})
+		}
+		s.PropsMu.Unlock()
+		return portChanged
+	}
+	if !portsEqual(s.Ports, newPorts) {
+		portChanged = true
+		logger.Debugf("bluez source %s ports changed from %v to %v", s.Name, s.Ports, newPorts)
+		s.setPropPorts(newPorts)
+	}
+	if s.ActivePort.Name != newActivePort.Name {
+		portChanged = true
+		logger.Debugf("bluez source %s active port changed from %s to %s", s.Name, s.ActivePort.Name, newActivePort.Name)
+		s.setPropActivePort(newActivePort)
+	}
+	s.PropsMu.Unlock()
+
+	if portChanged {
+		defaultSource := s.audio.defaultSource
+		if defaultSource != nil && defaultSource.Name == s.Name {
+			logger.Debugf("default source update bluez active port %s", newActivePort.Name)
+			s.audio.resumeSourceConfig(s)
+		}
+	}
+	return portChanged
+}
+
 func (s *Source) getPath() dbus.ObjectPath {
 	return dbus.ObjectPath(dbusPath + "/Source" + strconv.Itoa(int(s.index)))
 }
@@ -317,13 +359,19 @@ func (s *Source) update(sourceInfo *pulse.Source) (portChanged bool) {
 	s.setPropBalance(newBalance)
 
 	newPorts := toPorts(sourceInfo.Ports)
+	newActivePort := toPort(sourceInfo.ActivePort)
+	if len(newPorts) == 0 && isBluezSource(s.Name) {
+		// The Bluetooth loopback source has no PulseAudio ports.  Derive the
+		// input port from the card profile so port-based switching and the
+		// control center's active-input state keep working.
+		newPorts, newActivePort = s.audio.getBlueZSourcePorts(s.Name, s.Card)
+	}
 	if !portsEqual(s.Ports, newPorts) {
 		portChanged = true
 		logger.Debugf("source %s ports changed from %v to %v", s.Name, s.Ports, newPorts)
 		s.setPropPorts(newPorts)
 	}
 
-	newActivePort := toPort(sourceInfo.ActivePort)
 	if s.ActivePort.Name != newActivePort.Name {
 		portChanged = true
 		logger.Debugf("source %s active port changed from %s to %s", s.Name, s.ActivePort.Name, newActivePort.Name)

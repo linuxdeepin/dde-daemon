@@ -941,6 +941,53 @@ func (a *Audio) SetPort(cardId uint32, portName string, direction int32) *dbus.E
 	return dbusutil.ToError(err)
 }
 
+// getBlueZSourcePorts maps a Bluetooth loopback source to the card input
+// port(s) compatible with the current card profile.  WirePlumber's
+// bluez_input.<device> loopback source is the visible microphone, but
+// PipeWire-Pulse reports no ports on it, while dde-daemon's port model is
+// card-based.
+func (a *Audio) getBlueZSourcePorts(name string, cardId uint32) (ports []Port, activePort Port) {
+	if !isBluezSource(name) {
+		return nil, Port{}
+	}
+	card, err := a.cards.get(cardId)
+	if err != nil || card == nil || card.ActiveProfile == nil {
+		return nil, Port{}
+	}
+	for _, p := range card.Ports {
+		if p.Direction != pulse.DirectionSource {
+			continue
+		}
+		if !p.Profiles.Exists(card.ActiveProfile.Name) {
+			continue
+		}
+		port := toPort(p.PortInfo)
+		ports = append(ports, port)
+		if port.Name == "headset-input" {
+			activePort = port
+		}
+	}
+	if len(ports) > 0 && activePort.Name == "" {
+		activePort = ports[0]
+	}
+	return ports, activePort
+}
+
+// refreshBlueZSourcePorts re-syncs existing Bluetooth loopback sources after
+// a card profile change, even if PipeWire does not emit a source update.
+func (a *Audio) refreshBlueZSourcePorts(cardId uint32) {
+	a.mu.Lock()
+	sources := make([]*Source, 0, len(a.sources))
+	for _, source := range a.sources {
+		sources = append(sources, source)
+	}
+	a.mu.Unlock()
+
+	for _, source := range sources {
+		source.syncBlueZPorts(cardId)
+	}
+}
+
 func (a *Audio) findSink(cardId uint32, activePortName string) *Sink {
 	for _, sink := range a.sinks {
 
@@ -1857,7 +1904,7 @@ func (a *Audio) SetBluetoothAudioMode(mode string) *dbus.Error {
 	GetConfigKeeper().SetMode(card, a.defaultSink.ActivePort.Name, mode)
 	card.core.SetProfile(mode)
 
-	return dbusutil.ToError(fmt.Errorf("%s cannot support %s mode", card.core.Name, mode))
+	return nil
 }
 
 func (a *Audio) setEnableAutoSwitchPort(value bool) {

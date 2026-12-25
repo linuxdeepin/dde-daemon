@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2018 - 2022 UnionTech Software Technology Co., Ltd.
+// SPDX-FileCopyrightText: 2018-2026 UnionTech Software Technology Co., Ltd.
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -30,6 +30,13 @@ var (
 /* 判断设备是否是蓝牙设备，可以用声卡名，也可以用sink、端口等名称 */
 func isBluezAudio(name string) bool {
 	return strings.Contains(strings.ToLower(name), "bluez")
+}
+
+// WirePlumber exposes the Bluetooth headset microphone through a loopback
+// source named "bluez_input.<device>".  It is a virtual source on top of the
+// card's input route, so PipeWire-Pulse reports no per-source ports for it.
+func isBluezSource(name string) bool {
+	return isBluezAudio(name) && !strings.HasSuffix(name, ".monitor")
 }
 
 /* 获取蓝牙声卡的模式(a2dp/headset) */
