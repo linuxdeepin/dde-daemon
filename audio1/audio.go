@@ -1278,6 +1278,16 @@ func (a *Audio) Reset() *dbus.Error {
 	return dbusutil.ToError(dconfigSoundEffect.ResetAll())
 }
 
+// propNodeLinkGroup is set by PipeWire on both halves of a filter node pair
+// (filter-chain, loopback, echo-cancel...).
+const propNodeLinkGroup = "node.link-group"
+
+// isFilterStream reports whether a stream is the internal half of a PipeWire
+// filter rather than the stream of an application.
+func isFilterStream(props map[string]string) bool {
+	return props[propNodeLinkGroup] != ""
+}
+
 func (a *Audio) moveSinkInputsToSink(inputs []uint32) {
 	if len(a.sinkInputs) == 0 {
 		return
@@ -1312,6 +1322,16 @@ func (a *Audio) moveSinkInputsToSink(inputs []uint32) {
 			continue
 		} else if strings.Contains(s.Name, "remap-sink-mono") {
 			vrList = append(vrList, index)
+		} else if isFilterStream(s.PropList) {
+			// The playback side of a PipeWire filter that the daemon did not
+			// create itself (filter-chain, loopback...) is wired to a fixed
+			// target by whoever created it. Moving it to the default sink
+			// rewires the filter: a speaker protection or equalizer chain
+			// then plays into the wrong device, or into itself, and the
+			// device behind it goes silent. Only the streams of applications
+			// follow the default sink.
+			logger.Debugf("skip sink-input %d (%s): it belongs to filter %s",
+				index, s.Name, s.PropList[propNodeLinkGroup])
 		} else {
 			list = append(list, index)
 		}
