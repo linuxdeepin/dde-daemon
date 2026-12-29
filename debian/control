@@ -96,6 +96,7 @@ Conflicts:
 Provides:
  lastore-daemon-migration,
 Recommends:
+ dde-crypto (>= 1.0.4),
  flatpak,
  proxychains4,
  mesa-utils,

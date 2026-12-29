@@ -6,6 +6,7 @@ package uadp
 
 import (
 	"errors"
+	"sync"
 
 	dbus "github.com/godbus/dbus/v5"
 	polkit "github.com/linuxdeepin/go-dbus-factory/system/org.freedesktop.policykit1"
@@ -14,10 +15,6 @@ import (
 )
 
 //go:generate dbusutil-gen em -type Manager
-
-// RSA-2048
-const uadpEncryptMaxSize = 256 - 11
-const uadpDecryptMaxSize = 256
 
 const uadpActionId = "org.deepin.dde.uadp.doAction"
 
@@ -41,30 +38,41 @@ func checkAuthorization(actionId string, sysBusName string) error {
 	return nil
 }
 
+type tpmBackend interface {
+	Available() bool
+	Encrypt([]byte) []byte
+	Decrypt([]byte) []byte
+}
+
 type Manager struct {
 	service *dbusutil.Service
 
-	ctx    *CryptoContext
-	aesCtx *AesContext
-	dm     *DataManager
+	ctx       tpmBackend
+	aesCtx    *AesContext
+	dm        *DataManager
+	whitebox  *whiteboxCache
+	dataOpsMu sync.Mutex // 串行化两个 D-Bus 入口共享的 UADP 数据操作。
+	loadErr   error      // 记录启动时加载索引的错误，发生错误时拒绝数据操作。
 }
 
 func newManager(service *dbusutil.Service) *Manager {
 	logger.Debugf("newManager")
+	ctx := NewCryptoContext()
+	if ctx.handle != nil && !ctx.Load(uadpKeyFile) {
+		ctx.CreateKey()
+		ctx.Save(uadpKeyFile)
+	}
 	m := &Manager{
 		service: service,
-		ctx:     NewCryptoContext(),
+		ctx:     ctx,
 		aesCtx:  NewAesContext(),
-		dm:      NewDataManager(uadpDataDir),
+		dm:      NewDataManager(uadpDir),
 	}
 
-	if m.ctx.handle != nil && !m.ctx.Load(uadpKeyFile) {
-		m.ctx.CreateKey()
-		m.ctx.Save(uadpKeyFile)
+	m.loadErr = m.dm.Load()
+	if m.loadErr != nil {
+		logger.Warning(m.loadErr)
 	}
-
-	m.dm.Load(uadpDataMap)
-
 	return m
 }
 
@@ -97,6 +105,11 @@ func (m *Manager) ListName(sender dbus.Sender) ([]string, *dbus.Error) {
 		return []string{}, dbusutil.ToError(err)
 	}
 
+	m.dataOpsMu.Lock()
+	defer m.dataOpsMu.Unlock()
+	if m.loadErr != nil {
+		return nil, dbusutil.ToError(m.loadErr)
+	}
 	return m.dm.ListName(exec), nil
 }
 
@@ -113,29 +126,46 @@ func (m *Manager) Set(sender dbus.Sender, name string, data []byte) *dbus.Error 
 		return dbusutil.ToError(err)
 	}
 
-	aesKey := m.aesCtx.GenKey()
+	return dbusutil.ToError(m.set(exec, name, data))
+}
+
+func (m *Manager) set(exec, name string, data []byte) error {
+	m.dataOpsMu.Lock()
+	defer m.dataOpsMu.Unlock()
+	if m.loadErr != nil {
+		return m.loadErr
+	}
+	old := m.dm.Data[exec][name]
+	if old.KeyType != "" && old.KeyType != keyTPM && old.KeyType != keyWhitebox {
+		// 系统降级后，保留当前版本无法识别的记录。
+		return errUnknownKeyType
+	}
+	aesKey, err := m.aesCtx.GenKey()
+	if err != nil {
+		return err
+	}
 	encryptedData, err := m.aesCtx.Encrypt(data, aesKey)
 	if err != nil {
-		logger.Warning(err)
+		return err
 	}
-	encryptedKey := m.ctx.Encrypt(aesKey)
-	if len(encryptedKey) == 0 {
-		encryptedKey = aesKey
-	}
-
-	err = m.dm.SetData(uadpDataDir, exec, name, encryptedKey, encryptedData)
+	file := m.dm.dataFile(encryptedData)
+	entry, err := m.wrapKey(exec, name, file, aesKey)
 	if err != nil {
-		logger.Warning(err)
-		return dbusutil.ToError(err)
+		return err
 	}
-
-	err = m.dm.Save(uadpDataMap)
-	if err != nil {
-		logger.Warning(err)
-		return dbusutil.ToError(err)
+	// Set 提供完整的新数据。TPM 封装成功后，替换旧记录不再依赖白盒密钥。
+	if entry.KeyType == keyWhitebox {
+		if old.KeyType == keyWhitebox {
+			if _, err := m.unwrapKey(exec, name, old); err != nil {
+				return err
+			}
+		}
+		// 缓存可用不代表重启后仍能恢复主密钥，提交前还需核对磁盘文件。
+		if err := m.whitebox.checkFiles(); err != nil {
+			return err
+		}
 	}
-
-	return nil
+	return m.dm.SetData(exec, name, entry, encryptedData)
 }
 
 func (m *Manager) Get(sender dbus.Sender, name string) ([]byte, *dbus.Error) {
@@ -151,18 +181,25 @@ func (m *Manager) Get(sender dbus.Sender, name string) ([]byte, *dbus.Error) {
 		return []byte{}, dbusutil.ToError(err)
 	}
 
-	key, data, err := m.dm.GetData(exec, name)
+	data, err := m.get(exec, name)
+	return data, dbusutil.ToError(err)
+}
+
+func (m *Manager) get(exec, name string) ([]byte, error) {
+	m.dataOpsMu.Lock()
+	defer m.dataOpsMu.Unlock()
+	if m.loadErr != nil {
+		return nil, m.loadErr
+	}
+	entry, data, err := m.dm.GetData(exec, name)
 	if err != nil {
-		logger.Warning(err)
+		return nil, err
 	}
-
-	decryptedKey := m.ctx.Decrypt(key)
-	if len(decryptedKey) == 0 {
-		decryptedKey = key
+	key, err := m.unwrapKey(exec, name, entry)
+	if err != nil {
+		return nil, err
 	}
-	decryptedData, _ := m.aesCtx.Decrypt(data, decryptedKey)
-
-	return decryptedData, dbusutil.ToError(err)
+	return m.aesCtx.Decrypt(data, key)
 }
 
 func (m *Manager) Delete(sender dbus.Sender, name string) *dbus.Error {
@@ -178,14 +215,12 @@ func (m *Manager) Delete(sender dbus.Sender, name string) *dbus.Error {
 		return dbusutil.ToError(err)
 	}
 
-	m.dm.DeleteData(exec, name)
-
-	err = m.dm.Save(uadpDataMap)
-	if err != nil {
-		logger.Warning(err)
-		return dbusutil.ToError(err)
+	m.dataOpsMu.Lock()
+	defer m.dataOpsMu.Unlock()
+	if m.loadErr != nil {
+		return dbusutil.ToError(m.loadErr)
 	}
-	return nil
+	return dbusutil.ToError(m.dm.DeleteData(exec, name))
 }
 
 func (m *Manager) Release(sender dbus.Sender) *dbus.Error {
@@ -201,14 +236,12 @@ func (m *Manager) Release(sender dbus.Sender) *dbus.Error {
 		return dbusutil.ToError(err)
 	}
 
-	m.dm.DeleteProcess(exec)
-
-	err = m.dm.Save(uadpDataMap)
-	if err != nil {
-		logger.Warning(err)
-		return dbusutil.ToError(err)
+	m.dataOpsMu.Lock()
+	defer m.dataOpsMu.Unlock()
+	if m.loadErr != nil {
+		return dbusutil.ToError(m.loadErr)
 	}
-	return nil
+	return dbusutil.ToError(m.dm.DeleteProcess(exec))
 }
 
 func (m *Manager) getExecPath(sender dbus.Sender) (string, error) {
