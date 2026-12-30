@@ -1,3 +1,9 @@
+dde-daemon (6.3.3) unstable; urgency=medium
+
+  * Release 6.3.3
+
+ -- Fangxun Zhao <zhaofangxun@uniontech.com>  Wed, 30 Dec 2026 15:35:26 +0800
+
 dde-daemon (6.3.2) unstable; urgency=medium
 
   * i18n: Updates for project Deepin Desktop Environment (#1311)
