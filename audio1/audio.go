@@ -841,7 +841,7 @@ func (a *Audio) init() error {
 	a.setPropCardsWithoutUnavailable(a.cards.stringWithoutUnavailable())
 	a.PropsMu.Unlock()
 
-	go a.handleEvent()
+	go a.handleEvent(a.eventChan, a.quit)
 	go a.handleStateChanged()
 	logger.Debug("init done")
 
@@ -1475,7 +1475,9 @@ func (a *Audio) updateDefaultSink(sinkName string) {
 	sinkInfo := a.getPhySinkInfoByName(sinkName)
 	if sinkInfo == nil {
 		// 如果是null-sink再检查一次，是否可以自动切换端口
+		a.PropsMu.Lock()
 		a.setPropDefaultSink("/")
+		a.PropsMu.Unlock()
 		a.defaultSink = nil
 		if strings.Contains(sinkName, "null-sink") {
 			a.autoSwitchOutputPort()
