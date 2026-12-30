@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2018 - 2022 UnionTech Software Technology Co., Ltd.
+// SPDX-FileCopyrightText: 2018 - 2026 UnionTech Software Technology Co., Ltd.
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -39,6 +39,18 @@ func Test_isPortExists(t *testing.T) {
 	assert.Equal(t, isPortExists("MG-T1S", tests), true)
 	assert.Equal(t, isPortExists("", tests), true)
 	assert.Equal(t, isPortExists("MG", tests), false)
+}
+
+func Test_isFilterStream(t *testing.T) {
+	// The playback half of a PipeWire filter-chain.
+	assert.True(t, isFilterStream(map[string]string{
+		"node.name":       "effect_output.eq",
+		propNodeLinkGroup: "filter-chain-1234-56",
+	}))
+	// The stream of an application.
+	assert.False(t, isFilterStream(map[string]string{"application.name": "Music"}))
+	assert.False(t, isFilterStream(map[string]string{propNodeLinkGroup: ""}))
+	assert.False(t, isFilterStream(nil))
 }
 
 func Test_isStrvEqual(t *testing.T) {
