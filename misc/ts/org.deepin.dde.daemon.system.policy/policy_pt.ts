@@ -34,12 +34,12 @@
 		<message>
 			<location filename="org.deepin.dde.daemon.scale-plymouth!message" line="0"/>
 			<source>Authentication is required to scale the boot theme</source>
-			<translation type="unfinished"/>
+			<translation>É obrigatório autenticação para alterar a escala do tema de arranque</translation>
 		</message>
 		<message>
 			<location filename="org.deepin.dde.daemon.scale-plymouth!description" line="0"/>
 			<source>Scale the plymouth boot theme</source>
-			<translation type="unfinished"/>
+			<translation>Alterar a escala do tema de arranque plymouth</translation>
 		</message>
 	</context>
 </TS>
