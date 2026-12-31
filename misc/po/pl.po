@@ -307,7 +307,7 @@ msgstr "Przejdź do czyszczenia"
 
 #: ../../keybinding1/shortcuts/id_name_map.go:13
 msgid "Launcher"
-msgstr "Program wywołujący"
+msgstr "Launcher"
 
 #: ../../keybinding1/shortcuts/id_name_map.go:14
 msgid "Terminal"
