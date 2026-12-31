@@ -239,7 +239,11 @@ func main() {
 	}
 
 	C.init()
-	proxy.SetupProxy()
+	// The proxy variables go to every program the session starts, so they are only
+	// ours to set in DDE itself.
+	if isDeepinSession() {
+		proxy.SetupProxy()
+	}
 
 	app := NewSessionDaemon(logger)
 	if app == nil {
