@@ -155,12 +155,12 @@ msgstr "Klient dostępu do książki telefonicznej"
 #: ../../bluetooth1/bluez_profile.go:25
 #: ../../system/bluetooth1/bluez_profile.go:25
 msgid "Message access"
-msgstr "Wiadomości dostępu"
+msgstr "Dostęp do wiadomości"
 
 #: ../../bluetooth1/bluez_profile.go:26
 #: ../../system/bluetooth1/bluez_profile.go:26
 msgid "Message notification"
-msgstr "Wiadomości powiadomień"
+msgstr "Powiadomienie"
 
 #: ../../bluetooth1/obex_agent.go:439 ../../bluetooth1/utils_notify.go:130
 msgid "Cancel"
@@ -634,7 +634,7 @@ msgstr "Upewnij się, że %q jest włączone i znajduje się w zasięgu"
 msgid ""
 "%q can no longer connect to %q. Try to forget this device and pair it again."
 msgstr ""
-"%q nie może się już połączyć z %q. Spróbuj zapomnieć te urządzenie i sparuj "
+"%q nie może się już połączyć z %q. Spróbuj zapomnieć to urządzenie i sparuj "
 "je ponownie."
 
 #: ../../timedate1/manager_format.go:75
@@ -650,8 +650,8 @@ msgid ""
 "Authentication is required to control whether network time synchronization "
 "shall be enabled"
 msgstr ""
-"Wymagane jest uwierzytelnienie, aby kontrolować synchronizację z czasu "
-"sieciowego"
+"Wymagane jest uwierzytelnienie, aby ustawić synchronizację z czasem "
+"sieciowym"
 
 #: ../../timedate1/manager_ifc.go:83
 msgid "Authentication is required to change NTP server"
