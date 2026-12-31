@@ -4,7 +4,6 @@
 # FIRST AUTHOR <EMAIL@ADDRESS>, YEAR.
 # 
 # Translators:
-# Hubert Ożga <hubert.ozga@outlook.com>, 2025
 # Pyroxar <kacper-paczos@linux.pl>, 2025
 # Grzegorz Ciężarkiewicz <pegaz19803@gmail.com>, 2025
 # Marcin Kozioł <koziol.martin@gmail.com>, 2025
@@ -97,7 +96,7 @@ msgstr "dde-control-center"
 #: ../../audio1/audio_events.go:713
 #, c-format
 msgid "%s had been disabled"
-msgstr "1%s został wyłączony"
+msgstr "%s został wyłączony"
 
 #: ../../audio1/audio_events.go:714
 msgid "Open"
