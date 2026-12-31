@@ -279,7 +279,7 @@ msgstr "Naciśnięty prawy przycisk myszy"
 
 #: ../../gesture1/gesture_action.go:51
 msgid "Mouse right button released"
-msgstr "Uwolniony prawy przycisk myszy"
+msgstr "Zwolniony prawy przycisk myszy"
 
 #: ../../gesture1/gesture_action.go:52
 msgid "Show/hide clipboard"
