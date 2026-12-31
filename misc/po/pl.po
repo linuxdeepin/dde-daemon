@@ -4,7 +4,6 @@
 # FIRST AUTHOR <EMAIL@ADDRESS>, YEAR.
 # 
 # Translators:
-# Hubert Ożga <hubert.ozga@outlook.com>, 2025
 # Pyroxar <kacper-paczos@linux.pl>, 2025
 # Grzegorz Ciężarkiewicz <pegaz19803@gmail.com>, 2025
 # Marcin Kozioł <koziol.martin@gmail.com>, 2025
@@ -97,7 +96,7 @@ msgstr "dde-control-center"
 #: ../../audio1/audio_events.go:713
 #, c-format
 msgid "%s had been disabled"
-msgstr "1%s został wyłączony"
+msgstr "%s został wyłączony"
 
 #: ../../audio1/audio_events.go:714
 msgid "Open"
@@ -156,12 +155,12 @@ msgstr "Klient dostępu do książki telefonicznej"
 #: ../../bluetooth1/bluez_profile.go:25
 #: ../../system/bluetooth1/bluez_profile.go:25
 msgid "Message access"
-msgstr "Wiadomości dostępu"
+msgstr "Dostęp do wiadomości"
 
 #: ../../bluetooth1/bluez_profile.go:26
 #: ../../system/bluetooth1/bluez_profile.go:26
 msgid "Message notification"
-msgstr "Wiadomości powiadomień"
+msgstr "Powiadomienie"
 
 #: ../../bluetooth1/obex_agent.go:439 ../../bluetooth1/utils_notify.go:130
 msgid "Cancel"
@@ -280,7 +279,7 @@ msgstr "Naciśnięty prawy przycisk myszy"
 
 #: ../../gesture1/gesture_action.go:51
 msgid "Mouse right button released"
-msgstr "Uwolniony prawy przycisk myszy"
+msgstr "Zwolniony prawy przycisk myszy"
 
 #: ../../gesture1/gesture_action.go:52
 msgid "Show/hide clipboard"
@@ -308,7 +307,7 @@ msgstr "Przejdź do czyszczenia"
 
 #: ../../keybinding1/shortcuts/id_name_map.go:13
 msgid "Launcher"
-msgstr "Program wywołujący"
+msgstr "Launcher"
 
 #: ../../keybinding1/shortcuts/id_name_map.go:14
 msgid "Terminal"
@@ -348,7 +347,7 @@ msgstr "Zrzut okna"
 
 #: ../../keybinding1/shortcuts/id_name_map.go:23
 msgid "Delay screenshot"
-msgstr "Opóźniony zrzutu ekranu"
+msgstr "Opóźniony zrzut ekranu"
 
 #: ../../keybinding1/shortcuts/id_name_map.go:24
 msgid "OCR (Image to Text)"
@@ -441,7 +440,7 @@ msgstr "Przełącz podobne okna w odwrotnej kolejności"
 
 #: ../../keybinding1/shortcuts/id_name_map.go:72
 msgid "Switch windows"
-msgstr "Przełącz okno"
+msgstr "Przełącz okna"
 
 #: ../../keybinding1/shortcuts/id_name_map.go:73
 msgid "Switch windows in reverse"
@@ -635,7 +634,7 @@ msgstr "Upewnij się, że %q jest włączone i znajduje się w zasięgu"
 msgid ""
 "%q can no longer connect to %q. Try to forget this device and pair it again."
 msgstr ""
-"%q nie może się już połączyć z %q. Spróbuj zapomnieć te urządzenie i sparuj "
+"%q nie może się już połączyć z %q. Spróbuj zapomnieć to urządzenie i sparuj "
 "je ponownie."
 
 #: ../../timedate1/manager_format.go:75
@@ -651,8 +650,8 @@ msgid ""
 "Authentication is required to control whether network time synchronization "
 "shall be enabled"
 msgstr ""
-"Wymagane jest uwierzytelnienie, aby kontrolować synchronizację z czasu "
-"sieciowego"
+"Wymagane jest uwierzytelnienie, aby ustawić synchronizację z czasem "
+"sieciowym"
 
 #: ../../timedate1/manager_ifc.go:83
 msgid "Authentication is required to change NTP server"
