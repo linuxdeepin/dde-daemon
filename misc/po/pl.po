@@ -440,7 +440,7 @@ msgstr "Przełącz podobne okna w odwrotnej kolejności"
 
 #: ../../keybinding1/shortcuts/id_name_map.go:72
 msgid "Switch windows"
-msgstr "Przełącz okno"
+msgstr "Przełącz okna"
 
 #: ../../keybinding1/shortcuts/id_name_map.go:73
 msgid "Switch windows in reverse"
