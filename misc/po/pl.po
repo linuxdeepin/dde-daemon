@@ -348,7 +348,7 @@ msgstr "Zrzut okna"
 
 #: ../../keybinding1/shortcuts/id_name_map.go:23
 msgid "Delay screenshot"
-msgstr "Opóźniony zrzutu ekranu"
+msgstr "Opóźniony zrzut ekranu"
 
 #: ../../keybinding1/shortcuts/id_name_map.go:24
 msgid "OCR (Image to Text)"
